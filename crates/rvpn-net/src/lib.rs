@@ -5,6 +5,8 @@ use thiserror::Error;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod linux_forwarding;
+#[cfg(target_os = "linux")]
 mod linux_killswitch;
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod unsupported;
@@ -15,6 +17,8 @@ mod windows_killswitch;
 
 #[cfg(target_os = "linux")]
 pub use linux::SystemNet;
+#[cfg(target_os = "linux")]
+pub use linux_forwarding::{ForwardingBackend, LinuxForwardingGuard};
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub use unsupported::SystemNet;
 #[cfg(target_os = "windows")]

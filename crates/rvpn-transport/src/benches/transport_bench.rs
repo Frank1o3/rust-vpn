@@ -97,7 +97,7 @@ fn ipv4_packet(payload_len: usize) -> Vec<u8> {
 }
 
 fn ipv4_checksum(header: &[u8]) -> u16 {
-    let sum = header.chunks_exact(2).fold(0u32, |sum, pair| {
+    let sum = header.as_chunks::<2>().0.iter().fold(0u32, |sum, pair| {
         sum + u32::from(u16::from_be_bytes([pair[0], pair[1]]))
     });
     let sum = (sum & 0xffff) + (sum >> 16);
@@ -116,7 +116,7 @@ fn routing_fixture() -> (Router, rvpn_core::SessionId, Vec<u8>) {
 }
 
 fn bench_routing(c: &mut Criterion) {
-    let (mut router, sender, packet) = routing_fixture();
+    let (router, sender, packet) = routing_fixture();
     c.bench_function("routing_ipv4_authorized_forward", |b| {
         b.iter(|| {
             assert!(matches!(

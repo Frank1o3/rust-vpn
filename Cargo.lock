@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-client"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2612,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-config"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "hex",
  "ipnet",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "rvpn-transport",
  "thiserror 2.0.21",
@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-crypto"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytes",
  "chacha20",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-dns"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "hickory-server",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-interface"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytes",
  "libc",
@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-ipc"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "interprocess",
  "libc",
@@ -2688,10 +2688,12 @@ dependencies = [
 
 [[package]]
 name = "rvpn-net"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
+ "cc",
  "futures-util",
  "ipnet",
+ "libc",
  "mnl",
  "nftnl",
  "rtnetlink",
@@ -2704,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-protocol"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytes",
  "rvpn-core",
@@ -2714,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-routing"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ipnet",
  "rvpn-core",
@@ -2722,7 +2724,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-server"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2748,7 +2750,7 @@ dependencies = [
 
 [[package]]
 name = "rvpn-transport"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytes",
  "criterion",

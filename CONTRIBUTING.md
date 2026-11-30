@@ -11,7 +11,7 @@ RVPN is a Rust workspace containing the Linux client and server, Android client,
 
 ## Development setup
 
-Use a current stable Rust toolchain (edition 2024). Linux development also requires the native networking dependencies used by the workspace, including libmnl and libnftnl development headers. Android work additionally uses the Gradle/Android NDK toolchain documented under `apps/rvpn-android/android`.
+Use a current stable Rust toolchain (edition 2024). Linux development also requires the native networking dependencies used by the workspace: libmnl and libnftnl development headers for nftables, and libiptc/libip6tc development headers and libraries for legacy iptables. On Debian-family systems, install `libmnl-dev`, `libnftnl-dev`, and `libiptc-dev`; on Fedora, install `libmnl-devel`, `libnftnl-devel`, and `iptables-legacy-devel`. Android work additionally uses the Gradle/Android NDK toolchain documented under `apps/rvpn-android/android`.
 
 Clone and validate:
 

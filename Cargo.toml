@@ -39,12 +39,13 @@
         authors=["Frank1o3"]
         edition="2024"
         license="GPL-3.0-or-later"
-        version="0.3.3"
+        version="0.3.4"
 
     [workspace.dependencies]
         anyhow="1.0.105"
         bytes="1.12.2"
         caps="0.5.6"
+        cc="1.2.46"
         chacha20="0.10.2"
         chacha20poly1305="0.11"
         criterion={version="0.8.2", default-features=false}
@@ -67,7 +68,7 @@
         sha2="0.11.3"
         tao="0.38.0"
         thiserror="2.0.21"
-        tokio={version="1.54.1", features=["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"]}
+        tokio={version="1.54.1", features=["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"]}
         tokio-util="0.7.20"
         toml="1.2.3"
         tracing="0.1.44"

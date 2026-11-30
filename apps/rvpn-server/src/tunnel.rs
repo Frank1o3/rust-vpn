@@ -167,20 +167,36 @@ fn config_projection<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(value).context("serializing configuration for reload comparison")
 }
 
-async fn reload_config(
-    path: &Path,
-    config: &mut ServerConfig,
-    identities: &mut Vec<PeerIdentity>,
-    certificate_authority: &mut Option<CertificateAuthorityConfig>,
-    active: &mut HashMap<SessionId, ActivePeer>,
-    pending: &mut PendingHandshakes,
-    router: &mut Router,
-    per_source_limit: &mut usize,
-    outbound: &OutboundQueue,
-    transport: &UdpTransport,
-    obfuscation: Option<&ObfuscationKey>,
-    dns_reloader: &DnsReloader,
-) -> Result<bool> {
+struct ReloadContext<'a> {
+    path: &'a Path,
+    config: &'a mut ServerConfig,
+    identities: &'a mut Vec<PeerIdentity>,
+    certificate_authority: &'a mut Option<CertificateAuthorityConfig>,
+    active: &'a mut HashMap<SessionId, ActivePeer>,
+    pending: &'a mut PendingHandshakes,
+    router: &'a mut Router,
+    per_source_limit: &'a mut usize,
+    outbound: &'a OutboundQueue,
+    transport: &'a UdpTransport,
+    obfuscation: Option<&'a ObfuscationKey>,
+    dns_reloader: &'a DnsReloader,
+}
+
+async fn reload_config(context: ReloadContext<'_>) -> Result<bool> {
+    let ReloadContext {
+        path,
+        config,
+        identities,
+        certificate_authority,
+        active,
+        pending,
+        router,
+        per_source_limit,
+        outbound,
+        transport,
+        obfuscation,
+        dns_reloader,
+    } = context;
     let text = tokio::fs::read_to_string(path)
         .await
         .with_context(|| format!("reading reloaded configuration {}", path.display()))?;
@@ -496,20 +512,20 @@ pub async fn run_server_loop(
                     #[cfg(not(unix))]
                     { std::future::pending::<()>().await; }
                 } => {
-                    match reload_config(
-                        &config_path,
-                        &mut config,
-                        &mut identities,
-                        &mut certificate_authority,
-                        &mut active,
-                        &mut pending,
-                        &mut router,
-                        &mut per_source_pending_limit,
-                        &outbound,
-                        &transport,
+                    match reload_config(ReloadContext {
+                        path: &config_path,
+                        config: &mut config,
+                        identities: &mut identities,
+                        certificate_authority: &mut certificate_authority,
+                        active: &mut active,
+                        pending: &mut pending,
+                        router: &mut router,
+                        per_source_limit: &mut per_source_pending_limit,
+                        outbound: &outbound,
+                        transport: &transport,
                         obfuscation,
-                        &dns_reloader,
-                    ).await {
+                        dns_reloader: &dns_reloader,
+                    }).await {
                         Ok(true) => tracing::info!("server configuration reloaded"),
                         Ok(false) => tracing::debug!("configuration reload found no changes"),
                         Err(error) => tracing::error!(%error, "server configuration reload rejected"),
