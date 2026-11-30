@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use ipnet::IpNet;
 use rvpn_config::ClientConfig;
 use rvpn_interface::{DeviceMode, TunConfig, VirtualInterface};
-use rvpn_net::{KillSwitchSpec, NetConfigurator, RouteSpec, SystemNet};
+use rvpn_net::{KillSwitchBackend, KillSwitchSpec, NetConfigurator, RouteSpec, SystemNet};
 use std::net::{IpAddr, SocketAddr};
 
 pub async fn create_client_devices(
@@ -40,6 +40,7 @@ pub async fn install_bootstrap_kill_switch(
             endpoint,
             tunnel_interface: None,
             uid: 0,
+            backend: KillSwitchBackend::Auto,
         })
         .await
         .context("installing Windows bootstrap kill switch")?;
@@ -81,6 +82,7 @@ pub async fn configure_client_network(
             endpoint: server,
             tunnel_interface: Some(dev.name().to_owned()),
             uid: 0,
+            backend: KillSwitchBackend::Auto,
         })
         .await
         .context("installing Windows RVPN kill switch")?;
@@ -289,6 +291,7 @@ pub async fn refresh_client_endpoint(
             endpoint: new_server,
             tunnel_interface: Some(dev.name().to_owned()),
             uid: 0,
+            backend: KillSwitchBackend::Auto,
         })
         .await
         .context("refreshing Windows RVPN kill switch")?;

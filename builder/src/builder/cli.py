@@ -294,6 +294,13 @@ def ask_client_options(setup: SetupConfig, peer_name: str, platform: str) -> Cli
         )
 
     mtu = prompt_int("Client interface MTU", setup.server_mtu, minimum=576, maximum=65535)
+    firewall_backend = "auto"
+    if platform != "android":
+        firewall_backend = prompt_choice(
+            "Linux client firewall backend (ignored on Windows)",
+            ["auto", "nftables", "iptables"],
+            "auto",
+        )
     dns_replace = prompt_bool(
         "Replace the server hostname with its resolved IP in this client config",
         False,
@@ -323,6 +330,7 @@ def ask_client_options(setup: SetupConfig, peer_name: str, platform: str) -> Cli
         interface_name=interface_name,
         mode=mode,
         mtu=mtu,
+        firewall_backend=firewall_backend,
         tap_name=tap_name,
         dns_replace=dns_replace,
         dns_servers=dns_servers,

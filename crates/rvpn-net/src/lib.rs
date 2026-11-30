@@ -63,6 +63,15 @@ pub struct KillSwitchSpec {
     /// The interface permitted for tunnel traffic, or `None` while bootstrapping.
     pub tunnel_interface: Option<String>,
     pub uid: u32,
+    pub backend: KillSwitchBackend,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KillSwitchBackend {
+    #[default]
+    Auto,
+    Iptables,
+    Nftables,
 }
 
 #[allow(async_fn_in_trait)]

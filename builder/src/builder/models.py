@@ -82,6 +82,7 @@ class ClientOptions:
     interface_name: str
     mode: str
     mtu: int
+    firewall_backend: str
     tap_name: Optional[str]
     dns_replace: bool
     dns_servers: str

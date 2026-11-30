@@ -130,6 +130,9 @@ server = "vpn.example.net:9000"
 dns_replace = false
 obfuscation_key = "<same optional key>"
 
+[firewall]
+backend = "auto" # auto, iptables, or nftables; Linux client kill switch
+
 [interface]
 name = "rvpn-client0"
 mode = "tun"
@@ -155,6 +158,12 @@ For IPv4 default-route mode, `endpoint_gateway` keeps the server's UDP route
 on the physical network. Use `routes` instead of `default_route` for split
 tunnelling. RVPN assigns the matching tunnel address as the source for default
 routes, preventing LAN addresses from entering the tunnel.
+
+`[firewall].backend` selects the Linux client's kill-switch backend. `auto`
+tries nftables and falls back to the legacy `iptables-legacy` and
+`ip6tables-legacy` tools. Select `iptables` or `nftables` to require a specific
+backend. This setting does not change route installation, which uses Linux
+rtnetlink. Other client platforms use their native firewall backend.
 
 Client `[interface].dns_servers` configures which resolver the device uses.
 Server `[dns].upstreams` configures where the server-side tunnel DNS forwarder

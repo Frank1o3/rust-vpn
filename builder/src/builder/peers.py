@@ -279,6 +279,9 @@ def _format_enrolled_client(
         lines.append(f"obfuscation_key={toml_str(server_config['obfuscation_key'])}")
     lines.extend([
         "",
+        "[firewall]",
+        '    backend="auto"',
+        "",
         "[interface]",
         f"    address={toml_str(f'{ipv4_peer}/{ipv4.network.prefixlen}')}",
         '    mode="tun"',

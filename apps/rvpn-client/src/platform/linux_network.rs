@@ -1,8 +1,8 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use ipnet::IpNet;
 use rvpn_config::ClientConfig;
 use rvpn_interface::{DeviceMode, TunConfig, VirtualInterface};
-use rvpn_net::{KillSwitchSpec, NetConfigurator, RouteSpec, SystemNet};
+use rvpn_net::{KillSwitchBackend, KillSwitchSpec, NetConfigurator, RouteSpec, SystemNet};
 use std::net::{IpAddr, SocketAddr};
 
 pub async fn create_client_devices(
@@ -131,13 +131,24 @@ pub async fn install_bootstrap_kill_switch(
     }
     let uid = unsafe { libc::geteuid() };
     let net = SystemNet::new().context("opening Linux networking backend")?;
-    net.install_kill_switch(&KillSwitchSpec {
-        endpoint,
-        tunnel_interface: None,
-        uid,
-    })
-    .await
-    .context("installing Linux bootstrap kill switch")?;
+    if let Err(error) = net
+        .install_kill_switch(&KillSwitchSpec {
+            endpoint,
+            tunnel_interface: None,
+            uid,
+            backend: kill_switch_backend(config),
+        })
+        .await
+    {
+        let cleanup = net.remove_kill_switch(uid).await;
+        let error = anyhow!(error);
+        return Err(match cleanup {
+            Ok(()) => error.context("installing Linux bootstrap kill switch"),
+            Err(cleanup_error) => error.context(format!(
+                "installing Linux bootstrap kill switch; cleanup also failed: {cleanup_error}"
+            )),
+        });
+    }
     tracing::info!(uid, %endpoint, "Linux bootstrap kill switch is active after endpoint resolution");
     Ok(true)
 }
@@ -166,6 +177,7 @@ pub async fn configure_client_network(
             endpoint: server,
             tunnel_interface: Some(dev.name().to_owned()),
             uid,
+            backend: kill_switch_backend(config),
         })
         .await
         .context("updating Linux kill switch for tunnel interface")?;
@@ -475,12 +487,21 @@ pub async fn refresh_client_endpoint(
             endpoint: new_server,
             tunnel_interface: Some(dev.name().to_owned()),
             uid,
+            backend: kill_switch_backend(config),
         })
         .await
         .context("refreshing Linux RVPN kill switch")?;
         preserve_server_route(&net, new_server).await?;
     }
     Ok(())
+}
+
+fn kill_switch_backend(config: &ClientConfig) -> KillSwitchBackend {
+    match config.firewall.backend {
+        rvpn_config::FirewallBackend::Auto => KillSwitchBackend::Auto,
+        rvpn_config::FirewallBackend::Iptables => KillSwitchBackend::Iptables,
+        rvpn_config::FirewallBackend::Nftables => KillSwitchBackend::Nftables,
+    }
 }
 
 async fn remove_endpoint_route(net: &SystemNet, server: SocketAddr) {

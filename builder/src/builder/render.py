@@ -211,6 +211,14 @@ def render_client_toml(setup: SetupConfig, peer: PeerSetup) -> str:
         lines.append(f"obfuscation_key={toml_str(setup.obfuscation_key)}")
     lines.append("")
 
+    lines.extend(
+        [
+            "[firewall]",
+            f"    backend={toml_str(peer.client.firewall_backend)}",
+            "",
+        ]
+    )
+
     interface = peer.client
     server_prefix = setup.server_v4.split("/")[-1]
     lines.extend(

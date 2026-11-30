@@ -7,7 +7,7 @@ mod util;
 #[cfg(test)]
 mod tests;
 
-pub use basic::{AuthMode, ClientConfig, Config, LinkConfig};
+pub use basic::{AuthMode, ClientConfig, ClientFirewallConfig, Config, LinkConfig};
 pub use error::ConfigError;
 pub use network::{
     ClientRoutingConfig, DeviceMode, FirewallBackend, ForwardingConfig, HandshakeConfig,

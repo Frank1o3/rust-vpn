@@ -3,8 +3,8 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use crate::ConfigError;
 use crate::network::{
-    ClientRoutingConfig, ConfigValidation, HandshakeConfig, InterfaceConfig, LivenessConfig,
-    RekeyConfig,
+    ClientRoutingConfig, ConfigValidation, FirewallBackend, HandshakeConfig, InterfaceConfig,
+    LivenessConfig, RekeyConfig,
 };
 use crate::util::{decode_certificate, decode_key32, validate_endpoint_syntax};
 
@@ -97,8 +97,18 @@ pub struct ClientConfig {
     #[serde(default)]
     pub routing: ClientRoutingConfig,
     #[serde(default)]
+    pub firewall: ClientFirewallConfig,
+    #[serde(default)]
     pub liveness: LivenessConfig,
     pub obfuscation_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientFirewallConfig {
+    /// Linux client kill-switch backend. Other platforms use their native firewall.
+    #[serde(default)]
+    pub backend: FirewallBackend,
 }
 
 impl ClientConfig {

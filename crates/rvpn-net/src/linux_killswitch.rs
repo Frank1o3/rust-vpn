@@ -1,6 +1,11 @@
-use crate::{KillSwitchSpec, NetError};
+use crate::{KillSwitchBackend, KillSwitchSpec, NetError};
 use nftnl::{Batch, Chain, ChainType, Policy, ProtoFamily, Rule, Table, nft_expr};
-use std::{ffi::CStr, net::SocketAddr};
+use std::{
+    ffi::CStr,
+    io::Write,
+    net::SocketAddr,
+    process::{Command, Stdio},
+};
 
 const CHAIN_NAME: &CStr = c"output";
 const OUTPUT_HOOK_PRIORITY: i32 = -100;
@@ -102,6 +107,52 @@ fn table_name(uid: u32) -> String {
 }
 
 pub fn install(spec: &KillSwitchSpec) -> Result<(), NetError> {
+    let backend = match spec.backend {
+        KillSwitchBackend::Nftables => {
+            install_nftables(spec)?;
+            remove_iptables(spec.uid).unwrap_or_else(
+                |error| tracing::warn!(%error, "could not remove old RVPN iptables kill switch"),
+            );
+            KillSwitchBackend::Nftables
+        }
+        KillSwitchBackend::Iptables => {
+            install_iptables(spec)?;
+            if let Err(error) = delete_table(spec.uid) {
+                tracing::warn!(%error, "could not remove old RVPN nftables kill switch");
+            }
+            KillSwitchBackend::Iptables
+        }
+        KillSwitchBackend::Auto => match install_nftables(spec) {
+            Ok(()) => {
+                remove_iptables(spec.uid).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not remove old RVPN iptables kill switch")
+                });
+                KillSwitchBackend::Nftables
+            }
+            Err(nft_error) => {
+                tracing::debug!(%nft_error, "nftables kill switch unavailable; trying legacy iptables");
+                install_iptables(spec).map_err(|iptables_error| {
+                    NetError::Operation(format!(
+                        "nftables failed ({nft_error}); legacy iptables failed ({iptables_error})"
+                    ))
+                })?;
+                if let Err(error) = delete_table(spec.uid) {
+                    tracing::warn!(%error, "could not remove old RVPN nftables kill switch");
+                }
+                KillSwitchBackend::Iptables
+            }
+        },
+    };
+    let backend_name = match backend {
+        KillSwitchBackend::Nftables => "nftables",
+        KillSwitchBackend::Iptables => "iptables",
+        KillSwitchBackend::Auto => unreachable!("auto resolves to an installed backend"),
+    };
+    tracing::info!(uid = spec.uid, endpoint = %spec.endpoint, tunnel = ?spec.tunnel_interface, backend = backend_name, "installed persistent RVPN kill switch");
+    Ok(())
+}
+
+fn install_nftables(spec: &KillSwitchSpec) -> Result<(), NetError> {
     match send_batch(build_batch(spec, true)?) {
         Ok(()) => {}
         Err(error) if is_missing_table_error(&error) => {
@@ -112,8 +163,187 @@ pub fn install(spec: &KillSwitchSpec) -> Result<(), NetError> {
         }
         Err(error) => return Err(error),
     }
-    tracing::info!(uid = spec.uid, endpoint = %spec.endpoint, tunnel = ?spec.tunnel_interface, "installed persistent RVPN kill switch");
     Ok(())
+}
+
+fn iptables_chain(uid: u32) -> String {
+    format!("RVPNKS_{uid}")
+}
+
+fn iptables_binary(ipv6: bool) -> &'static str {
+    if ipv6 {
+        "ip6tables-legacy"
+    } else {
+        "iptables-legacy"
+    }
+}
+
+fn run_iptables(ipv6: bool, args: &[&str]) -> Result<std::process::Output, NetError> {
+    Command::new(iptables_binary(ipv6))
+        .arg("-w")
+        .args(args)
+        .output()
+        .map_err(|error| NetError::Operation(format!("running {}: {error}", iptables_binary(ipv6))))
+}
+
+fn run_iptables_restore(ipv6: bool, rules: &str) -> Result<(), NetError> {
+    let binary = if ipv6 {
+        "ip6tables-legacy-restore"
+    } else {
+        "iptables-legacy-restore"
+    };
+    let mut child = Command::new(binary)
+        .args(["-w", "--noflush"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| NetError::Operation(format!("running {binary}: {error}")))?;
+    if let Err(error) = child
+        .stdin
+        .take()
+        .expect("iptables-restore stdin was piped")
+        .write_all(rules.as_bytes())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(NetError::Operation(format!(
+            "writing rules to {binary}: {error}"
+        )));
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| NetError::Operation(format!("waiting for {binary}: {error}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(NetError::Operation(format!(
+            "{binary} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+fn install_iptables_family(spec: &KillSwitchSpec, ipv6: bool) -> Result<(), NetError> {
+    let chain = iptables_chain(spec.uid);
+    iptables_chain_exists_and_owned(ipv6, &chain, spec.uid)?;
+    let hook_exists = run_iptables(ipv6, &["-t", "filter", "-C", "OUTPUT", "-j", &chain])?
+        .status
+        .success();
+    let mut rules = String::from("*filter\n");
+    // With --noflush, declaring an existing user chain flushes only that
+    // chain; the restore transaction switches its contents atomically.
+    rules.push_str(&format!(":{chain} - [0:0]\n"));
+    if !hook_exists {
+        rules.push_str(&format!("-I OUTPUT 1 -j {chain}\n"));
+    }
+    if spec.tunnel_interface.as_deref() != Some("lo") {
+        rules.push_str(&format!("-A {chain} -o lo -j RETURN\n"));
+    }
+    if let Some(tunnel) = spec.tunnel_interface.as_deref() {
+        validate_iptables_token(tunnel)?;
+        rules.push_str(&format!("-A {chain} -o {tunnel} -j RETURN\n"));
+    }
+
+    for protocol in ["udp", "tcp"] {
+        let mut rule = format!("-A {chain} -p {protocol} --dport 53");
+        if let Some(tunnel) = spec.tunnel_interface.as_deref() {
+            rule.push_str(&format!(" ! -o {tunnel}"));
+        }
+        rule.push_str(" -j DROP\n");
+        rules.push_str(&rule);
+    }
+
+    let uid = spec.uid.to_string();
+    let endpoint = spec.endpoint.ip().to_string();
+    if spec.endpoint.is_ipv6() == ipv6 {
+        let port = spec.endpoint.port().to_string();
+        rules.push_str(&format!(
+            "-A {chain} -m owner --uid-owner {uid} -p udp -d {endpoint} --dport {port} -j ACCEPT\n"
+        ));
+    }
+    rules.push_str(&format!(
+        "-A {chain} -m owner --uid-owner {uid} -j DROP\nCOMMIT\n"
+    ));
+
+    run_iptables_restore(ipv6, &rules)
+}
+
+fn validate_iptables_token(value: &str) -> Result<(), NetError> {
+    if value.is_empty()
+        || value.len() >= libc::IFNAMSIZ
+        || value
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || matches!(byte, b'!' | b'"' | b'\\'))
+    {
+        return Err(NetError::Operation(format!(
+            "invalid tunnel interface name for legacy firewall: {value:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn iptables_chain_exists_and_owned(ipv6: bool, chain: &str, uid: u32) -> Result<bool, NetError> {
+    let output = run_iptables(ipv6, &["-t", "filter", "-S", chain])?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let marker = format!("-m owner --uid-owner {uid} -j DROP");
+    if !String::from_utf8_lossy(&output.stdout).contains(&marker) {
+        return Err(NetError::Operation(format!(
+            "legacy firewall chain {chain} exists but is not an RVPN kill-switch chain"
+        )));
+    }
+    Ok(true)
+}
+
+fn install_iptables(spec: &KillSwitchSpec) -> Result<(), NetError> {
+    if let Some(tunnel) = &spec.tunnel_interface {
+        std::ffi::CString::new(tunnel.as_str())
+            .map_err(|_| NetError::Operation("invalid tunnel interface name".into()))?;
+    }
+    install_iptables_family(spec, false)?;
+    install_iptables_family(spec, true)?;
+    Ok(())
+}
+
+fn remove_iptables_family(uid: u32, ipv6: bool) -> Result<(), NetError> {
+    let chain = iptables_chain(uid);
+    let output = match run_iptables(ipv6, &["-t", "filter", "-S", &chain]) {
+        Ok(output) => output,
+        Err(NetError::Operation(error)) if error.contains("No such file") => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !output.status.success() {
+        return Ok(());
+    }
+    let marker = format!("-m owner --uid-owner {uid} -j DROP");
+    if !String::from_utf8_lossy(&output.stdout).contains(&marker) {
+        return Err(NetError::Operation(format!(
+            "legacy firewall chain {chain} exists but is not an RVPN kill-switch chain"
+        )));
+    }
+
+    let mut rules = String::from("*filter\n");
+    while run_iptables(ipv6, &["-t", "filter", "-C", "OUTPUT", "-j", &chain])
+        .is_ok_and(|output| output.status.success())
+    {
+        rules.push_str(&format!("-D OUTPUT -j {chain}\n"));
+    }
+    rules.push_str(&format!("-F {chain}\n-X {chain}\nCOMMIT\n"));
+    run_iptables_restore(ipv6, &rules)
+}
+
+fn remove_iptables(uid: u32) -> Result<(), NetError> {
+    let ipv4 = remove_iptables_family(uid, false);
+    let ipv6 = remove_iptables_family(uid, true);
+    match (ipv4, ipv6) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(ipv4), Err(ipv6)) => Err(NetError::Operation(format!(
+            "IPv4 cleanup failed ({ipv4}); IPv6 cleanup failed ({ipv6})"
+        ))),
+    }
 }
 
 fn build_batch(spec: &KillSwitchSpec, replace: bool) -> Result<Batch, NetError> {
@@ -158,7 +388,15 @@ fn build_batch(spec: &KillSwitchSpec, replace: bool) -> Result<Batch, NetError> 
 }
 
 pub fn remove(uid: u32) -> Result<(), NetError> {
-    delete_table(uid)
+    let nftables = delete_table(uid);
+    let iptables = remove_iptables(uid);
+    match (nftables, iptables) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(nftables), Err(iptables)) => Err(NetError::Operation(format!(
+            "nftables cleanup failed ({nftables}); iptables cleanup failed ({iptables})"
+        ))),
+    }
 }
 
 fn add_interface_accept(
@@ -307,6 +545,7 @@ mod tests {
             endpoint: endpoint.parse().unwrap(),
             tunnel_interface: Some("rvpn0".into()),
             uid: 1001,
+            backend: KillSwitchBackend::Auto,
         }
     }
 
@@ -358,6 +597,7 @@ mod tests {
             endpoint: "203.0.113.9:51820".parse().unwrap(),
             tunnel_interface: None,
             uid: 1001,
+            backend: KillSwitchBackend::Auto,
         });
         let packet = |interface, protocol, destination| OutputPacket {
             uid: 1001,
