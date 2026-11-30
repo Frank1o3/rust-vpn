@@ -1,21 +1,15 @@
 [project]
-name = "builder"
-version = "0.1.0"
-description = "Cli tool to setup Rust vpn or RVPN configs"
-readme = "README.md"
-authors = [
-    { name = "Frank1o3", email = "jahdy1o3@gmail.com" }
-]
-requires-python = ">=3.13"
-dependencies = [
-    "cryptography>=50.0.1",
-    "rich>=15.0.0",
-    "segno>=1.6.6",
-]
+    authors=[{name="Frank1o3", email="jahdy1o3@gmail.com"}]
+    dependencies=["cryptography>=50.0.1", "rich>=15.0.0", "segno>=1.6.6"]
+    description="Cli tool to setup Rust vpn or RVPN configs"
+    name="builder"
+    readme="README.md"
+    requires-python=">=3.14"
+    version="0.1.0"
 
-[project.scripts]
-builder = "builder:cli.main"
+    [project.scripts]
+        builder="builder:cli.main"
 
 [build-system]
-requires = ["uv_build>=0.12.17,<0.13.0"]
-build-backend = "uv_build"
+    build-backend="uv_build"
+    requires=["uv_build>=0.12.17,<0.13.0"]
