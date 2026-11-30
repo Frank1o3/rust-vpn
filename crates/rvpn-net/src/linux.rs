@@ -388,44 +388,93 @@ impl SystemNet {
         )
         .await
         .map_err(|e| NetError::Operation(e.to_string()))?;
-        let device: OwnedObjectPath = match manager.call("GetDeviceByIpIface", &name).await {
-            Ok(device) => device,
-            Err(_) => return Ok(()),
-        };
-        let device_proxy = Proxy::new(
+        let profile_id = format!("RVPN Client {name}");
+        if let Ok(device) = manager
+            .call::<_, _, OwnedObjectPath>("GetDeviceByIpIface", &name)
+            .await
+        {
+            let device_proxy = Proxy::new(
+                connection,
+                "org.freedesktop.NetworkManager",
+                device.as_str(),
+                "org.freedesktop.NetworkManager.Device",
+            )
+            .await
+            .map_err(|e| NetError::Operation(e.to_string()))?;
+            let active: OwnedObjectPath = device_proxy
+                .get_property("ActiveConnection")
+                .await
+                .map_err(|e| NetError::Operation(e.to_string()))?;
+            if active.as_str() != "/" {
+                let active_proxy = Proxy::new(
+                    connection,
+                    "org.freedesktop.NetworkManager",
+                    active.as_str(),
+                    "org.freedesktop.NetworkManager.Connection.Active",
+                )
+                .await
+                .map_err(|e| NetError::Operation(e.to_string()))?;
+                let id = active_proxy
+                    .get_property::<String>("Id")
+                    .await
+                    .map_err(|e| NetError::Operation(e.to_string()))?;
+                if id == profile_id {
+                    manager
+                        .call::<_, _, ()>("DeactivateConnection", &active)
+                        .await
+                        .map_err(|e| NetError::Operation(e.to_string()))?;
+                }
+            }
+        }
+        Self::delete_networkmanager_profiles(connection, &profile_id).await
+    }
+
+    async fn delete_networkmanager_profiles(
+        connection: &Connection,
+        profile_id: &str,
+    ) -> Result<(), NetError> {
+        let settings = Proxy::new(
             connection,
             "org.freedesktop.NetworkManager",
-            device.as_str(),
-            "org.freedesktop.NetworkManager.Device",
+            "/org/freedesktop/NetworkManager/Settings",
+            "org.freedesktop.NetworkManager.Settings",
         )
         .await
         .map_err(|e| NetError::Operation(e.to_string()))?;
-        let active: OwnedObjectPath = device_proxy
-            .get_property("ActiveConnection")
+        let profiles: Vec<OwnedObjectPath> = settings
+            .call("ListConnections", &())
+            .await
+            .map_err(|e| NetError::Operation(format!("listing NetworkManager profiles: {e}")))?;
+
+        for path in profiles {
+            let profile = Proxy::new(
+                connection,
+                "org.freedesktop.NetworkManager",
+                path.as_str(),
+                "org.freedesktop.NetworkManager.Settings.Connection",
+            )
             .await
             .map_err(|e| NetError::Operation(e.to_string()))?;
-        if active.as_str() == "/" {
-            return Ok(());
+            let values: HashMap<String, HashMap<String, OwnedVariant>> = profile
+                .call("GetSettings", &())
+                .await
+                .map_err(|e| NetError::Operation(e.to_string()))?;
+            let id = values
+                .get("connection")
+                .and_then(|section| section.get("id"))
+                .and_then(|value| value.try_clone().ok())
+                .and_then(|value| String::try_from(value).ok());
+            if id.as_deref() != Some(profile_id) {
+                continue;
+            }
+
+            profile.call::<_, _, ()>("Delete", &()).await.map_err(|e| {
+                NetError::Operation(format!(
+                    "deleting stale RVPN NetworkManager profile {profile_id}: {e}"
+                ))
+            })?;
         }
-        let active_proxy = Proxy::new(
-            connection,
-            "org.freedesktop.NetworkManager",
-            active.as_str(),
-            "org.freedesktop.NetworkManager.Connection.Active",
-        )
-        .await
-        .map_err(|e| NetError::Operation(e.to_string()))?;
-        let id = active_proxy
-            .get_property::<String>("Id")
-            .await
-            .map_err(|e| NetError::Operation(e.to_string()))?;
-        if id != format!("RVPN Client {name}") {
-            return Ok(());
-        }
-        manager
-            .call::<_, _, ()>("DeactivateConnection", &active)
-            .await
-            .map_err(|e| NetError::Operation(e.to_string()))
+        Ok(())
     }
 
     async fn set_dns_resolv_conf_fallback(servers: &[IpAddr]) -> Result<(), NetError> {
@@ -691,7 +740,9 @@ impl SystemNet {
 
         let specific_object = ObjectPath::try_from("/")
             .map_err(|e| NetError::Operation(format!("invalid NetworkManager object path: {e}")))?;
-        let options: HashMap<&str, Variant<'static>> = HashMap::new();
+        let mut options: HashMap<&str, Variant<'static>> = HashMap::new();
+        options.insert("persist", Variant::from("volatile"));
+        options.insert("bind-activation", Variant::from("dbus-client"));
 
         manager
             .call::<_, _, (OwnedObjectPath, OwnedObjectPath, HashMap<String, OwnedVariant>)>(
@@ -726,54 +777,47 @@ impl SystemNet {
         .await
         .map_err(|e| NetError::Operation(e.to_string()))?;
 
-        let device: OwnedObjectPath = match manager
+        let profile_id = format!("RVPN DNS {name}");
+        if let Ok(device) = manager
             .call::<_, _, OwnedObjectPath>("GetDeviceByIpIface", &name)
             .await
         {
-            Ok(device) => device,
-            Err(_) => return Ok(()),
-        };
-
-        let device_proxy = Proxy::new(
-            connection,
-            "org.freedesktop.NetworkManager",
-            device.as_str(),
-            "org.freedesktop.NetworkManager.Device",
-        )
-        .await
-        .map_err(|e| NetError::Operation(e.to_string()))?;
-
-        let active: OwnedObjectPath = device_proxy
-            .get_property("ActiveConnection")
+            let device_proxy = Proxy::new(
+                connection,
+                "org.freedesktop.NetworkManager",
+                device.as_str(),
+                "org.freedesktop.NetworkManager.Device",
+            )
             .await
             .map_err(|e| NetError::Operation(e.to_string()))?;
-        if active.as_str() == "/" {
-            return Ok(());
+
+            let active: OwnedObjectPath = device_proxy
+                .get_property("ActiveConnection")
+                .await
+                .map_err(|e| NetError::Operation(e.to_string()))?;
+            if active.as_str() != "/" {
+                let active_proxy = Proxy::new(
+                    connection,
+                    "org.freedesktop.NetworkManager",
+                    active.as_str(),
+                    "org.freedesktop.NetworkManager.Connection.Active",
+                )
+                .await
+                .map_err(|e| NetError::Operation(e.to_string()))?;
+                let id = active_proxy
+                    .get_property::<String>("Id")
+                    .await
+                    .map_err(|e| NetError::Operation(e.to_string()))?;
+                if id == profile_id {
+                    manager
+                        .call::<_, _, ()>("DeactivateConnection", &active)
+                        .await
+                        .map_err(|e| NetError::Operation(e.to_string()))?;
+                }
+            }
         }
 
-        let active_proxy = Proxy::new(
-            connection,
-            "org.freedesktop.NetworkManager",
-            active.as_str(),
-            "org.freedesktop.NetworkManager.Connection.Active",
-        )
-        .await
-        .map_err(|e| NetError::Operation(e.to_string()))?;
-        let id = active_proxy
-            .get_property::<String>("Id")
-            .await
-            .map_err(|e| NetError::Operation(e.to_string()))?;
-
-        if id != format!("RVPN DNS {name}") {
-            return Ok(());
-        }
-
-        manager
-            .call::<_, _, ()>("DeactivateConnection", &active)
-            .await
-            .map_err(|e| NetError::Operation(e.to_string()))?;
-
-        Ok(())
+        Self::delete_networkmanager_profiles(connection, &profile_id).await
     }
 
     async fn resolve_proxy<'a>(

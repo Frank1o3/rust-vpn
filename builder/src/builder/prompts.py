@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import shutil
-import subprocess
+import socket
+import struct
 from typing import Optional
 
 from rich.console import Console
@@ -272,18 +272,38 @@ def prompt_index_list(text: str, count: int) -> list[int]:
 
 
 def detect_external_interface() -> Optional[str]:
-    if shutil.which("ip"):
-        try:
-            output = subprocess.check_output(
-                ["ip", "route", "get", "8.8.8.8"],
-                text=True,
-                timeout=3,
-            )
-            fields = output.split()
-            if "dev" in fields:
-                return fields[fields.index("dev") + 1]
-        except Exception:
-            pass
+    # Read the kernel's route table directly instead of depending on the `ip`
+    # executable being installed in the environment running the builder.
+    try:
+        destination = int(ipaddress.IPv4Address("8.8.8.8"))
+        candidates: list[tuple[int, int, str]] = []
+        with open("/proc/net/route", encoding="ascii") as routes:
+            next(routes, None)  # header
+            for line in routes:
+                fields = line.split()
+                if len(fields) < 8:
+                    continue
+                (
+                    interface,
+                    raw_destination,
+                    _,
+                    raw_flags,
+                    _,
+                    _,
+                    raw_metric,
+                    raw_mask,
+                ) = fields[:8]
+                route_destination = struct.unpack("<I", bytes.fromhex(raw_destination))[0]
+                mask = struct.unpack("<I", bytes.fromhex(raw_mask))[0]
+                flags = int(raw_flags, 16)
+                if not (flags & 1) or (destination & mask) != (route_destination & mask):
+                    continue
+                prefix_length = mask.bit_count()
+                candidates.append((prefix_length, -int(raw_metric), interface))
+        if candidates:
+            return max(candidates)[2]
+    except (OSError, ValueError, struct.error):
+        pass
 
     try:
         import psutil  # type: ignore
