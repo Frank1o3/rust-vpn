@@ -36,21 +36,19 @@ impl SystemNet {
     /// Configure DNS for a native client tunnel using the host's available DNS backend.
     pub async fn set_dns_native(&self, name: &str, servers: &[IpAddr]) -> Result<(), NetError> {
         let connection = Self::system_bus().await.ok();
+        let nm_default_dns = if let Some(connection) = connection.as_ref() {
+            Self::network_manager_uses_default_dns(connection).await
+        } else {
+            false
+        };
 
-        if Self::network_manager_manages_dns().await
+        if (Self::network_manager_manages_dns().await || nm_default_dns)
             && let Some(connection) = connection.as_ref()
             && Self::network_manager_service_available(connection).await
         {
-            if let Err(error) = Self::set_networkmanager_device_managed(name, connection).await {
-                tracing::warn!(interface = name, %error, "could not mark native RVPN interface managed in NetworkManager");
-            }
             match self.set_dns_networkmanager(name, servers, connection).await {
                 Ok(()) => return Ok(()),
-                Err(error) => tracing::warn!(
-                    interface = name,
-                    %error,
-                    "NetworkManager DNS configuration failed; trying systemd-resolved"
-                ),
+                Err(error) => return Err(error),
             }
         }
 
@@ -93,45 +91,6 @@ impl SystemNet {
         }
 
         Self::revert_dns_resolv_conf_fallback().await
-    }
-
-    async fn set_networkmanager_device_managed(
-        name: &str,
-        connection: &Connection,
-    ) -> Result<(), NetError> {
-        let manager = Proxy::new(
-            connection,
-            "org.freedesktop.NetworkManager",
-            "/org/freedesktop/NetworkManager",
-            "org.freedesktop.NetworkManager",
-        )
-        .await
-        .map_err(|e| NetError::Operation(e.to_string()))?;
-        let device: OwnedObjectPath =
-            manager
-                .call("GetDeviceByIpIface", &name)
-                .await
-                .map_err(|e| {
-                    NetError::Operation(format!(
-                        "NetworkManager does not know native interface {name}: {e}"
-                    ))
-                })?;
-        let device_proxy = Proxy::new(
-            connection,
-            "org.freedesktop.NetworkManager",
-            device.as_str(),
-            "org.freedesktop.NetworkManager.Device",
-        )
-        .await
-        .map_err(|e| NetError::Operation(e.to_string()))?;
-        device_proxy
-            .set_property("Managed", true)
-            .await
-            .map_err(|e| {
-                NetError::Operation(format!(
-                    "NetworkManager could not mark interface {name} managed: {e}"
-                ))
-            })
     }
 
     async fn index(&self, name: &str) -> Result<u32, NetError> {
@@ -222,6 +181,12 @@ impl SystemNet {
         false
     }
 
+    async fn network_manager_uses_default_dns(connection: &Connection) -> bool {
+        Self::network_manager_dns_mode(connection)
+            .await
+            .is_ok_and(|mode| mode.eq_ignore_ascii_case("default"))
+    }
+
     async fn network_manager_service_available(connection: &Connection) -> bool {
         let Ok(dbus) = Proxy::new(
             connection,
@@ -241,13 +206,12 @@ impl SystemNet {
     /// True when the local NetworkManager configuration delegates DNS to NM
     /// and its D-Bus service is available to create a client tunnel device.
     pub async fn networkmanager_client_tun_available(&self) -> bool {
-        if !Self::network_manager_manages_dns().await {
-            return false;
-        }
         let Ok(connection) = Self::system_bus().await else {
             return false;
         };
         Self::network_manager_service_available(&connection).await
+            && (Self::network_manager_manages_dns().await
+                || Self::network_manager_uses_default_dns(&connection).await)
     }
 
     /// Ask NetworkManager to create and activate a temporary TUN/TAP profile
@@ -462,17 +426,6 @@ impl SystemNet {
             .call::<_, _, ()>("DeactivateConnection", &active)
             .await
             .map_err(|e| NetError::Operation(e.to_string()))
-    }
-
-    fn is_networkmanager_unmanaged_error(error: &NetError) -> bool {
-        let NetError::Operation(message) = error else {
-            return false;
-        };
-        let message = message.to_ascii_lowercase();
-        message.contains("strictly unmanaged")
-            || message.contains("not available on device")
-            || message.contains("could not enable management")
-            || message.contains("left rvpn interface")
     }
 
     async fn set_dns_resolv_conf_fallback(servers: &[IpAddr]) -> Result<(), NetError> {
@@ -1068,28 +1021,16 @@ impl NetConfigurator for SystemNet {
             }
         };
 
-        if Self::network_manager_manages_dns().await
-            && let Some(connection) = connection.as_ref()
+        if let Some(connection) = connection.as_ref()
             && Self::network_manager_service_available(connection).await
+            && (Self::network_manager_manages_dns().await
+                || Self::network_manager_uses_default_dns(connection).await)
         {
             tracing::info!(
                 interface = name,
-                "NetworkManager.conf sets `dns=default` under [main]; \
-                 configuring RVPN DNS via NetworkManager instead of systemd-resolved"
+                "NetworkManager is using its default DNS manager; configuring RVPN DNS through its device profile"
             );
-            return match self.set_dns_networkmanager(name, servers, connection).await {
-                Ok(()) => Ok(()),
-                Err(error) if Self::is_networkmanager_unmanaged_error(&error) => {
-                    tracing::warn!(
-                        interface = name,
-                        %error,
-                        "NetworkManager could not manage the RVPN device; falling back to \
-                         the backed-up /etc/resolv.conf"
-                    );
-                    Self::set_dns_resolv_conf_fallback(servers).await
-                }
-                Err(error) => Err(error),
-            };
+            return self.set_dns_networkmanager(name, servers, connection).await;
         }
 
         let Some(connection) = connection.as_ref() else {

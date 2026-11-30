@@ -7,7 +7,7 @@ use windows_sys::Win32::{
         CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2,
         GetIpForwardTable2, IP_ADDRESS_PREFIX, InitializeIpForwardEntry,
         InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
-        MIB_UNICASTIPADDRESS_ROW,
+        MIB_UNICASTIPADDRESS_ROW, SetIpForwardEntry2,
     },
     Networking::WinSock::{
         AF_INET, AF_INET6, IN_ADDR, IN6_ADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET,
@@ -85,7 +85,7 @@ impl NetConfigurator for SystemNet {
         row.OnLinkPrefixLength = address.prefix_len();
         row.PrefixOrigin = windows_sys::Win32::Networking::WinSock::IpPrefixOriginManual;
         row.SuffixOrigin = windows_sys::Win32::Networking::WinSock::IpSuffixOriginManual;
-        row.SkipAsSource = false;
+        row.SkipAsSource = 0;
 
         // SAFETY: `row` is fully initialized and remains valid for the duration of the call.
         let result = unsafe { CreateUnicastIpAddressEntry(&row) };
@@ -133,20 +133,33 @@ impl NetConfigurator for SystemNet {
             return Ok(());
         }
 
-        // Add first so a rejected replacement cannot leave the interface without its old route.
+        // Update an existing route in place. CreateIpForwardEntry2 can return
+        // ERROR_OBJECT_ALREADY_EXISTS when only the next hop differs; deleting
+        // every matching row after that error would remove the route without
+        // having installed its replacement.
+        if let Some(mut existing) = matching.into_iter().next() {
+            existing.NextHop = row.NextHop;
+            existing.Metric = row.Metric;
+            // SAFETY: `existing` was copied from the live IP Helper table and
+            // only its valid next-hop and metric fields were changed.
+            return check(unsafe { SetIpForwardEntry2(&existing) });
+        }
+
         // SAFETY: `row` is initialized with a destination, next hop, and interface index.
         let result = unsafe { CreateIpForwardEntry2(&row) };
-        if result != ERROR_OBJECT_ALREADY_EXISTS {
-            check(result)?;
-        }
-        for existing in matching {
-            // SAFETY: each row was copied from the live IP Helper route table.
-            let result = unsafe { DeleteIpForwardEntry2(&existing) };
-            if result != ERROR_NOT_FOUND {
-                check(result)?;
+        if result == ERROR_OBJECT_ALREADY_EXISTS {
+            // Another route update may have won the race. Verify the resulting
+            // row instead of deleting it or claiming an unrelated route worked.
+            let now = Self::routes(family)?;
+            if now.iter().any(|existing| {
+                existing.InterfaceIndex == index
+                    && prefix_matches(existing, route.destination)
+                    && same_next_hop(existing, route.gateway)
+            }) {
+                return Ok(());
             }
         }
-        Ok(())
+        check(result)
     }
 
     async fn delete_route(&self, route: &RouteSpec) -> Result<(), NetError> {

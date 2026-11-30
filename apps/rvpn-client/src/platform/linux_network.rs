@@ -11,6 +11,48 @@ pub async fn create_client_devices(
     mtu: u16,
 ) -> Result<(Option<VirtualInterface>, Option<VirtualInterface>, bool)> {
     let tun_name = client_interface_name(config.interface.name.as_deref(), false);
+    if mode == DeviceMode::Tun {
+        let net = SystemNet::new().context("opening NetworkManager networking backend")?;
+        if net.networkmanager_client_tun_available().await {
+            let addresses: Vec<IpNet> = config
+                .interface
+                .address
+                .iter()
+                .chain(&config.interface.addresses)
+                .map(|address| {
+                    address
+                        .parse()
+                        .with_context(|| format!("invalid configured interface address: {address}"))
+                })
+                .collect::<Result<_>>()?;
+            let dns_servers = config.interface.dns_server_list()?;
+            net.create_networkmanager_client_tun(
+                &tun_name,
+                mtu,
+                1, // NetworkManager's TUN mode
+                unsafe { libc::geteuid() },
+                unsafe { libc::getegid() },
+                &addresses,
+                &dns_servers,
+            )
+            .await
+            .context("creating NetworkManager-managed RVPN tunnel")?;
+
+            match VirtualInterface::attach(TunConfig {
+                name: Some(tun_name.clone()),
+                mtu,
+                mode: DeviceMode::Tun,
+            })
+            .await
+            {
+                Ok(tun) => return Ok((Some(tun), None, true)),
+                Err(error) => {
+                    let _ = net.deactivate_networkmanager_client_tun(&tun_name).await;
+                    return Err(error.into());
+                }
+            }
+        }
+    }
     let tap_name = config.interface.tap_name.clone().or_else(|| {
         if mode == DeviceMode::Tap {
             Some(tun_name.clone())
@@ -235,18 +277,16 @@ pub async fn configure_client_network(
         && let Ok(dns_servers) = config.interface.dns_server_list()
         && !dns_servers.is_empty()
     {
-        if let Err(error) = net.set_dns_native(dev.name(), &dns_servers).await {
-            tracing::warn!(
-                %error,
-                "native Linux DNS backend rejected RVPN DNS configuration"
-            );
-        } else {
-            tracing::info!(
-                interface = dev.name(),
-                dns = ?dns_servers,
-                "configured DNS servers for RVPN interface"
-            );
-        }
+        net.set_dns_native(dev.name(), &dns_servers)
+            .await
+            .with_context(|| {
+                format!("configuring Linux DNS servers for interface {}", dev.name())
+            })?;
+        tracing::info!(
+            interface = dev.name(),
+            dns = ?dns_servers,
+            "configured DNS servers for RVPN interface"
+        );
     }
 
     Ok(())
@@ -299,6 +339,26 @@ pub async fn teardown_client_network(
         }
         return;
     };
+
+    // Route installation can fail partway through configuration (for example,
+    // DNS setup can reject the selected backend). Remove all routes associated
+    // with this tunnel before releasing its device.
+    for route in &config.routing.routes {
+        let Ok(destination) = route.parse::<IpNet>() else {
+            continue;
+        };
+        if let Err(error) = net
+            .delete_route(&RouteSpec {
+                destination,
+                gateway: None,
+                interface_index: Some(interface_index),
+                source: None,
+            })
+            .await
+        {
+            tracing::debug!(%error, %destination, interface_index, "failed to remove configured Linux route");
+        }
+    }
 
     if config.routing.default_route {
         let source = tunnel_source(config, false).ok();

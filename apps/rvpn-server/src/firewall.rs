@@ -403,17 +403,24 @@ impl ForwardingGuard {
             let mut check = table_args.clone();
             check.extend(["-C", chain]);
             check.extend(spec.iter().copied());
-            if run(binary, check).await.is_err() {
+            let created = if run(binary, check).await.is_err() {
                 let mut insert = table_args.clone();
                 insert.extend(["-I", chain, "1"]);
                 insert.extend(spec.iter().copied());
                 run(binary, insert).await?;
-            }
+                true
+            } else {
+                false
+            };
 
-            let mut delete = table_args;
-            delete.extend(["-D", chain]);
-            delete.extend(spec.iter().copied());
-            self.cleanup.push(CleanupCommand::new(binary, &delete));
+            // Only remove rules this guard inserted. A matching rule may have
+            // been installed by the administrator or another RVPN process.
+            if created {
+                let mut delete = table_args;
+                delete.extend(["-D", chain]);
+                delete.extend(spec.iter().copied());
+                self.cleanup.push(CleanupCommand::new(binary, &delete));
+            }
         }
         Ok(())
     }
