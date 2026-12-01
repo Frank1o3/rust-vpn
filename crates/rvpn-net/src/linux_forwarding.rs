@@ -19,6 +19,8 @@ const RULE_ACCEPT: i32 = 0;
 const RULE_ESTABLISHED: i32 = 1;
 const RULE_TCPMSS: i32 = 2;
 const RULE_MASQUERADE: i32 = 3;
+// Linux conntrack state bits: ESTABLISHED = 2, RELATED = 4.
+const CT_STATE_ESTABLISHED_OR_RELATED: u32 = (1 << 1) | (1 << 2);
 
 struct ForwardingRules<'a> {
     tunnel: &'a str,
@@ -211,7 +213,10 @@ fn add_all_rules(
     add_interface_match(&mut established, true, external);
     add_interface_match(&mut established, false, tunnel);
     established.add_expr(&nft_expr!(ct state));
-    established.add_expr(&nft_expr!(bitwise mask 12_u32.to_be(), xor 0_u32));
+    established.add_expr(&nft_expr!(
+        bitwise mask CT_STATE_ESTABLISHED_OR_RELATED.to_be(),
+        xor 0_u32
+    ));
     established.add_expr(&nft_expr!(cmp != 0_u32));
     established.add_expr(&nft_expr!(verdict accept));
     batch.add(&established, nftnl::MsgType::Add);
