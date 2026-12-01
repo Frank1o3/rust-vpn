@@ -18,6 +18,12 @@ const RESOLV_CONF_PATH: &str = "/etc/resolv.conf";
 const RESOLV_CONF_BACKUP_PATH: &str = "/etc/resolv.conf.rvpn-backup";
 const NETWORKMANAGER_CONF_PATH: &str = "/etc/NetworkManager/NetworkManager.conf";
 
+fn networkmanager_object_gone(error: &impl std::fmt::Display) -> bool {
+    let message = error.to_string();
+    message.contains("UnknownObject")
+        || (message.contains("UnknownMethod") && message.contains("does not exist"))
+}
+
 #[derive(Clone)]
 pub struct SystemNet {
     handle: Handle,
@@ -355,7 +361,20 @@ impl SystemNet {
                     "NetworkManager failed to create RVPN client device {name}: {e}"
                 ))
             });
-        if let Err(error) = result {
+        let active_connection = match result {
+            Ok((_, active_connection, _)) => active_connection,
+            Err(error) => {
+                let _ = Self::deactivate_networkmanager_client_tun_on_bus(&connection, name).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = Self::wait_networkmanager_client_tun_active(
+            &connection,
+            active_connection.as_str(),
+            name,
+        )
+        .await
+        {
             let _ = Self::deactivate_networkmanager_client_tun_on_bus(&connection, name).await;
             return Err(error);
         }
@@ -369,6 +388,44 @@ impl SystemNet {
             "created and activated RVPN client device through NetworkManager"
         );
         Ok(())
+    }
+
+    async fn wait_networkmanager_client_tun_active(
+        connection: &Connection,
+        active_path: &str,
+        name: &str,
+    ) -> Result<(), NetError> {
+        let active = Proxy::new(
+            connection,
+            "org.freedesktop.NetworkManager",
+            active_path,
+            "org.freedesktop.NetworkManager.Connection.Active",
+        )
+        .await
+        .map_err(|e| NetError::Operation(e.to_string()))?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let state: u32 = active
+                .get_property("State")
+                .await
+                .map_err(|e| NetError::Operation(e.to_string()))?;
+            match state {
+                2 => return Ok(()), // NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+                4 => {
+                    return Err(NetError::Operation(format!(
+                        "NetworkManager deactivated RVPN client device {name} before activation completed"
+                    )));
+                }
+                _ if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                _ => {
+                    return Err(NetError::Operation(format!(
+                        "timed out waiting for NetworkManager to activate RVPN client device {name}"
+                    )));
+                }
+            }
+        }
     }
 
     pub async fn deactivate_networkmanager_client_tun(&self, name: &str) -> Result<(), NetError> {
@@ -455,10 +512,12 @@ impl SystemNet {
             )
             .await
             .map_err(|e| NetError::Operation(e.to_string()))?;
-            let values: HashMap<String, HashMap<String, OwnedVariant>> = profile
-                .call("GetSettings", &())
-                .await
-                .map_err(|e| NetError::Operation(e.to_string()))?;
+            let values: HashMap<String, HashMap<String, OwnedVariant>> =
+                match profile.call("GetSettings", &()).await {
+                    Ok(values) => values,
+                    Err(error) if networkmanager_object_gone(&error) => continue,
+                    Err(error) => return Err(NetError::Operation(error.to_string())),
+                };
             let id = values
                 .get("connection")
                 .and_then(|section| section.get("id"))
@@ -468,11 +527,13 @@ impl SystemNet {
                 continue;
             }
 
-            profile.call::<_, _, ()>("Delete", &()).await.map_err(|e| {
-                NetError::Operation(format!(
-                    "deleting stale RVPN NetworkManager profile {profile_id}: {e}"
-                ))
-            })?;
+            if let Err(error) = profile.call::<_, _, ()>("Delete", &()).await
+                && !networkmanager_object_gone(&error)
+            {
+                return Err(NetError::Operation(format!(
+                    "deleting stale RVPN NetworkManager profile {profile_id}: {error}"
+                )));
+            }
         }
         Ok(())
     }
