@@ -7,12 +7,12 @@ use windows_sys::{
             FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_EQUAL,
             FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT32, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
             FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWPM_ACTION0, FWPM_CONDITION_FLAGS,
-            FWPM_CONDITION_INTERFACE_INDEX, FWPM_CONDITION_IP_REMOTE_ADDRESS_V4,
-            FWPM_CONDITION_IP_REMOTE_ADDRESS_V6, FWPM_FILTER_CONDITION0,
-            FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0, FWPM_LAYER_OUTBOUND_IPPACKET_V4,
-            FWPM_LAYER_OUTBOUND_IPPACKET_V6, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0,
-            FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0,
-            FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+            FWPM_CONDITION_INTERFACE_INDEX, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
+            FWPM_LAYER_OUTBOUND_IPPACKET_V4, FWPM_LAYER_OUTBOUND_IPPACKET_V6,
+            FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
+            FwpmFilterAdd0, FwpmFilterDeleteByKey0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
+            FwpmTransactionBegin0, FwpmTransactionCommit0,
         },
         System::Rpc::RPC_C_AUTHN_DEFAULT,
     },
@@ -31,6 +31,7 @@ const FILTER_KEYS: [GUID; 8] = [
     GUID::from_u128(0x3e20b249_8911_4f17_9cb1_657b9f5135af),
 ];
 const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
+const FWP_E_CONDITION_NOT_FOUND: u32 = 0x8032_0002;
 const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
 const FWP_E_INVALID_WEIGHT: u32 = 0x8032_0025;
 
@@ -301,12 +302,22 @@ fn add_filter(
     };
     // SAFETY: filter, display string, and condition data are alive until the synchronous API
     // returns. The persistent filter stores its own copies of the supplied metadata and values.
-    check(unsafe { FwpmFilterAdd0(engine, &filter, ptr::null_mut(), ptr::null_mut()) })
+    let result = unsafe { FwpmFilterAdd0(engine, &filter, ptr::null_mut(), ptr::null_mut()) };
+    if result == 0 {
+        Ok(())
+    } else {
+        let NetError::Operation(message) = error(result) else {
+            unreachable!("WFP errors are represented as network operation errors")
+        };
+        Err(NetError::Operation(format!(
+            "adding WFP filter '{label}': {message}"
+        )))
+    }
 }
 
 fn address_condition_v4(mask: &mut FWP_V4_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
     FWPM_FILTER_CONDITION0 {
-        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS_V4,
+        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
         matchType: FWP_MATCH_EQUAL,
         conditionValue: windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0 {
             r#type: FWP_V4_ADDR_MASK,
@@ -317,7 +328,7 @@ fn address_condition_v4(mask: &mut FWP_V4_ADDR_AND_MASK) -> FWPM_FILTER_CONDITIO
 
 fn address_condition_v6(mask: &mut FWP_V6_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
     FWPM_FILTER_CONDITION0 {
-        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS_V6,
+        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
         matchType: FWP_MATCH_EQUAL,
         conditionValue: windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_CONDITION_VALUE0 {
             r#type: FWP_V6_ADDR_MASK,
@@ -333,6 +344,8 @@ fn check(code: u32) -> Result<(), NetError> {
 fn error(code: u32) -> NetError {
     let description = if code == FWP_E_INVALID_WEIGHT {
         "FWP_E_INVALID_WEIGHT (filter weight range must be between 0 and 15)"
+    } else if code == FWP_E_CONDITION_NOT_FOUND {
+        "FWP_E_CONDITION_NOT_FOUND (filter condition is not available at this WFP layer)"
     } else {
         "Windows Filtering Platform operation failed"
     };

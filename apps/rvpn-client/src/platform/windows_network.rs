@@ -234,8 +234,8 @@ async fn remove_tunnel_routes<const N: usize>(
     interface_index: u32,
 ) {
     for prefix in prefixes {
-        if let Ok(destination) = prefix.parse() {
-            if let Err(error) = net
+        if let Ok(destination) = prefix.parse()
+            && let Err(error) = net
                 .delete_route(&RouteSpec {
                     destination,
                     gateway: None,
@@ -243,9 +243,8 @@ async fn remove_tunnel_routes<const N: usize>(
                     source: None,
                 })
                 .await
-            {
-                tracing::debug!(%error, %prefix, "failed to remove Windows tunnel route");
-            }
+        {
+            tracing::debug!(%error, %prefix, "failed to remove Windows tunnel route");
         }
     }
 }

@@ -135,6 +135,7 @@ pub(crate) async fn run_client(
     let initial_server = rvpn_config::resolve_endpoint(&config.server)
         .await
         .context("resolving server endpoint")?;
+    tracing::info!(server = %initial_server, "resolved RVPN server endpoint");
     let bootstrap_kill_switch = install_bootstrap_kill_switch(&config, initial_server).await?;
     let result = run_client_inner(config, gui_state, shutdown, config_path, initial_server).await;
     if !bootstrap_kill_switch {
@@ -160,7 +161,6 @@ async fn run_client_inner(
     mut server: SocketAddr,
 ) -> Result<()> {
     config.validate_resolved(server)?;
-    tracing::info!(%server, "resolved RVPN server endpoint");
 
     if config.dns_replace {
         config.server = server.to_string();
