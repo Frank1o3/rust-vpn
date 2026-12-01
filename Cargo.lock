@@ -328,15 +328,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "caps"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd1ddba47aba30b6a889298ad0109c3b8dcb0e8fc993b459daa7067d46f865e0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2769,9 +2760,6 @@ name = "rvpn-tray"
 version = "0.3.3"
 dependencies = [
  "anyhow",
- "bytes",
- "caps",
- "libc",
  "rvpn-config",
  "rvpn-core",
  "rvpn-ipc",
@@ -2780,6 +2768,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

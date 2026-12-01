@@ -143,13 +143,13 @@ impl Drop for VirtualInterface {
             tracing::debug!(%error, "failed to shut down Wintun session during device drop");
         }
 
-        if let Some(reader) = self.reader.take() {
-            if let Err(error) = reader.join() {
-                tracing::debug!(
-                    ?error,
-                    "failed to join Wintun receive thread during device drop"
-                );
-            }
+        if let Some(reader) = self.reader.take()
+            && let Err(error) = reader.join()
+        {
+            tracing::debug!(
+                ?error,
+                "failed to join Wintun receive thread during device drop"
+            );
         }
 
         let _ = &self.adapter;

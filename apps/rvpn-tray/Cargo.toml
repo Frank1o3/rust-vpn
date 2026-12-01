@@ -7,9 +7,6 @@
 
 [dependencies]
     anyhow.workspace=true
-    bytes.workspace=true
-    caps.workspace=true
-    libc.workspace=true
     rvpn-config={path="../../crates/rvpn-config"}
     rvpn-core={path="../../crates/rvpn-core"}
     rvpn-ipc={path="../../crates/rvpn-ipc"}
@@ -18,3 +15,6 @@
     tracing.workspace=true
     tracing-subscriber.workspace=true
     tray-icon.workspace=true
+
+[target.'cfg(windows)'.dependencies]
+    windows-sys.workspace=true

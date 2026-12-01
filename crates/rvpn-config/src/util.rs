@@ -106,6 +106,9 @@ pub fn read_config_file(path: impl AsRef<std::path::Path>) -> Result<String, Con
         }
     }
 
+    #[cfg(not(unix))]
+    let _ = metadata;
+
     std::fs::read_to_string(path).map_err(ConfigError::Io)
 }
 

@@ -70,11 +70,25 @@ jobs:
           libraries required by your distribution before running them.
           EOF
 
-      - name: Upload Linux package
+      - name: Upload Linux client
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: rvpn-linux-x86_64
-          path: dist/linux-x86_64/
+          name: rvpn-linux-client-x86_64
+          path: dist/linux-x86_64/rvpn-client
+          if-no-files-found: error
+
+      - name: Upload Linux server
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rvpn-linux-server-x86_64
+          path: dist/linux-x86_64/rvpn-server
+          if-no-files-found: error
+
+      - name: Upload Linux tray
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: rvpn-linux-tray-x86_64
+          path: dist/linux-x86_64/rvpn-tray
           if-no-files-found: error
 
   build-android:
@@ -159,7 +173,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows client
+    name: Build Windows client and tray
     runs-on: windows-latest
     permissions:
       contents: read
@@ -182,8 +196,8 @@ jobs:
         with:
           key: windows-x86_64
 
-      - name: Build RVPN client
-        run: cargo build --locked --release -p rvpn-client --target $env:TARGET
+      - name: Build RVPN client and tray
+        run: cargo build --locked --release -p rvpn-client -p rvpn-tray --target $env:TARGET
 
       - name: Download Wintun
         shell: pwsh
@@ -198,6 +212,7 @@ jobs:
           $package = "$env:GITHUB_WORKSPACE\rvpn-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $package | Out-Null
           Copy-Item "target\$env:TARGET\release\rvpn-client.exe" "$package\rvpn-client.exe"
+          Copy-Item "target\$env:TARGET\release\rvpn-tray.exe" "$package\rvpn-tray.exe"
           Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" "$package\wintun.dll"
           @"
           RVPN Windows Client
@@ -207,6 +222,7 @@ jobs:
 
           Files:
             rvpn-client.exe
+            rvpn-tray.exe
             wintun.dll
 
           Usage:
@@ -218,6 +234,10 @@ jobs:
             - Windows 10/11
             - Administrator privileges
             - A valid RVPN client.toml
+
+          Run rvpn-tray.exe in your desktop session for tray controls and
+          connection status. The tray communicates with rvpn-client over its
+          local Windows named pipe.
           "@ | Set-Content "$package\README.txt" -Encoding utf8
           Compress-Archive -Path "$package\*" -DestinationPath "$env:GITHUB_WORKSPACE\rvpn-windows-x86_64.zip" -Force
 
@@ -269,9 +289,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
           mkdir -p release-assets
-          cp release-files/rvpn-linux-x86_64/rvpn-client "release-assets/rvpn-client-linux-x86_64"
-          cp release-files/rvpn-linux-x86_64/rvpn-server "release-assets/rvpn-server-linux-x86_64"
-          cp release-files/rvpn-linux-x86_64/rvpn-tray "release-assets/rvpn-tray-linux-x86_64"
+          cp release-files/rvpn-linux-client-x86_64/rvpn-client "release-assets/rvpn-client-linux-x86_64"
+          cp release-files/rvpn-linux-server-x86_64/rvpn-server "release-assets/rvpn-server-linux-x86_64"
+          cp release-files/rvpn-linux-tray-x86_64/rvpn-tray "release-assets/rvpn-tray-linux-x86_64"
           cp release-files/rvpn-android/rvpn-android-debug.apk "release-assets/rvpn-android-debug.apk"
           cp release-files/rvpn-windows-x86_64/rvpn-windows-x86_64.zip "release-assets/rvpn-windows-x86_64.zip"
           cat > release-assets/README.txt <<EOF
@@ -287,6 +307,7 @@ jobs:
 
           Windows x86_64:
             rvpn-windows-x86_64.zip
+              Contains rvpn-client.exe and rvpn-tray.exe.
           EOF
 
       - name: Publish GitHub prerelease
@@ -307,11 +328,11 @@ jobs:
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" \
               --title "RVPN ${VERSION} Beta" \
-              --notes "Beta build for RVPN ${VERSION}. Assets include Linux x86_64 binaries, an Android debug APK, and a Windows x86_64 ZIP." \
+              --notes "Beta build for RVPN ${VERSION}. Assets include Linux x86_64 client, server, and tray binaries, an Android debug APK, and a Windows x86_64 ZIP containing the client and tray." \
               --prerelease
           else
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "RVPN ${VERSION} Beta" \
-              --notes "Beta build for RVPN ${VERSION}. Assets include Linux x86_64 binaries, an Android debug APK, and a Windows x86_64 ZIP." \
+              --notes "Beta build for RVPN ${VERSION}. Assets include Linux x86_64 client, server, and tray binaries, an Android debug APK, and a Windows x86_64 ZIP containing the client and tray." \
               --prerelease
           fi

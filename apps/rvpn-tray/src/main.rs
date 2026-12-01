@@ -1,4 +1,4 @@
-use std::{fs, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use rvpn_ipc::{ControlRequest, ControlResponse, StatusSnapshot};
@@ -289,13 +289,14 @@ fn status_icon(connected: bool, activity: LedActivity) -> Icon {
 // -------------------------------------------------------------------------
 // Network traffic counters
 //
-// Linux implementation using /proc/net/dev.
+// Platform implementations use /proc/net/dev on Linux and GetIfTable2 on
+// Windows.
 //
 // Loopback is deliberately ignored so local IPC traffic doesn't make the
 // RVPN LED flash constantly.
 //
-// On non-Linux platforms this returns None, so the tray still gets live
-// status updates but the RX/TX traffic LED remains idle.
+// On other platforms this returns None, so the tray still gets live status
+// updates but the RX/TX traffic LED remains idle.
 // -------------------------------------------------------------------------
 
 fn read_network_counters() -> Option<NetworkCounters> {
@@ -304,7 +305,12 @@ fn read_network_counters() -> Option<NetworkCounters> {
         read_linux_network_counters()
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        read_windows_network_counters()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -312,7 +318,7 @@ fn read_network_counters() -> Option<NetworkCounters> {
 
 #[cfg(target_os = "linux")]
 fn read_linux_network_counters() -> Option<NetworkCounters> {
-    let contents = fs::read_to_string("/proc/net/dev").ok()?;
+    let contents = std::fs::read_to_string("/proc/net/dev").ok()?;
 
     let mut total_rx = 0u64;
     let mut total_tx = 0u64;
@@ -350,4 +356,32 @@ fn read_linux_network_counters() -> Option<NetworkCounters> {
         rx_bytes: total_rx,
         tx_bytes: total_tx,
     })
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_network_counters() -> Option<NetworkCounters> {
+    use std::{ptr, slice};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2,
+    };
+
+    let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+    // GetIfTable2 allocates the table on success; FreeMibTable releases it.
+    if unsafe { GetIfTable2(&mut table) } != 0 || table.is_null() {
+        return None;
+    }
+
+    let counters = unsafe {
+        let rows = slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        rows.iter()
+            .filter(|row| row.Type != IF_TYPE_SOFTWARE_LOOPBACK)
+            .fold(NetworkCounters::default(), |mut total, row| {
+                total.rx_bytes = total.rx_bytes.saturating_add(row.InOctets);
+                total.tx_bytes = total.tx_bytes.saturating_add(row.OutOctets);
+                total
+            })
+    };
+
+    unsafe { FreeMibTable(table.cast()) };
+    Some(counters)
 }
