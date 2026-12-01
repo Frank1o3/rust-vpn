@@ -206,13 +206,11 @@ requires a Unix platform.
 
 ## Local metrics portal
 
-On Unix, the server serves a browser dashboard at port `9842` on loopback and
-each configured tunnel address. Open `http://127.0.0.1:9842` on the server or
-`http://<server-tunnel-ip>:9842` through the tunnel, using an address configured
-under `[interface].address` or `[interface].addresses` in `server.toml`. Put
-IPv6 literals in brackets in the URL. The portal does not require login. Its
-read-only dashboard and Prometheus `GET /metrics` endpoint are accessible to
-anyone who can reach one of those addresses. It shows live peer rates and
-totals, transport counters, shaping and drop information, queue delay, and a
-rolling 15-minute aggregate rate chart. History remains in memory and resets
-when the server restarts. The portal currently requires a Unix platform.
+On Unix, the server serves a browser dashboard at port `9842` on IPv4 and IPv6
+loopback only. Open `http://127.0.0.1:9842` on the server; remote VPN peers
+cannot reach the portal through a tunnel address. The portal does not require
+login, so it is available to local processes that can connect to loopback. It
+shows live peer rates and totals, transport counters, shaping and drop
+information, queue delay, and a rolling 15-minute aggregate rate chart. History
+remains in memory and resets when the server restarts. The portal currently
+requires a Unix platform.

@@ -10,8 +10,8 @@ improving long-term operations.
 - Per-peer authenticated payload and wire-byte accounting, configurable
   transmit shaping and receive policing, bounded queues, and deficit
   round-robin outbound scheduling.
-- Server peer status over a local Unix socket and a loopback-only,
-  token-authenticated metrics portal. Metrics include traffic, drops, shaping,
+- Server peer status over a local Unix socket and a loopback-only metrics
+  portal. Metrics include traffic, drops, shaping,
   queue delay, rekeys, and activity age; they are in-memory and reset when the
   server restarts.
 - Linux kill-switch bootstrap rules, atomic rule replacement, IPv4 and IPv6

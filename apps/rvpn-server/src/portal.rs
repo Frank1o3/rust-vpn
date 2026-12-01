@@ -1,4 +1,4 @@
-//! Read-only metrics portal served on loopback and configured tunnel addresses.
+//! Read-only metrics portal served on loopback only.
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -19,14 +19,11 @@ const PORTAL_PORT: u16 = 9842;
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const HISTORY_SAMPLES: usize = 180;
 
-pub async fn serve(status: watch::Receiver<String>, tunnel_addresses: Vec<IpAddr>) -> Result<()> {
-    let mut addresses = vec![
+pub async fn serve(status: watch::Receiver<String>) -> Result<()> {
+    let addresses = [
         IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
     ];
-    addresses.extend(tunnel_addresses);
-    addresses.sort();
-    addresses.dedup();
 
     let mut listeners = Vec::with_capacity(addresses.len());
     for ip in addresses {
@@ -40,7 +37,7 @@ pub async fn serve(status: watch::Receiver<String>, tunnel_addresses: Vec<IpAddr
         }
     }
     if listeners.is_empty() {
-        anyhow::bail!("metrics portal could not bind to any configured address");
+        anyhow::bail!("metrics portal could not bind to loopback");
     }
 
     let mut tasks = tokio::task::JoinSet::new();
@@ -131,8 +128,20 @@ async fn handle_request(
     let mut request_parts = first.split_whitespace();
     let method = request_parts.next().unwrap_or_default();
     let path = request_parts.next().unwrap_or_default();
+    let hosts: Vec<_> = lines
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("host").then_some(value.trim())
+        })
+        .collect();
 
-    let (status, content_type, body) = if method != "GET" {
+    let (status, content_type, body) = if hosts.len() != 1 || !is_loopback_host(hosts[0]) {
+        (
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "Invalid Host header".to_string(),
+        )
+    } else if method != "GET" {
         (
             "405 Method Not Allowed",
             "text/plain; charset=utf-8",
@@ -168,6 +177,12 @@ async fn handle_request(
     stream.write_all(headers.as_bytes()).await?;
     stream.write_all(body.as_bytes()).await?;
     stream.shutdown().await
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    ["localhost:9842", "127.0.0.1:9842", "[::1]:9842"]
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
 }
 
 fn portal_json(snapshot: &str, history: Vec<Value>) -> String {
