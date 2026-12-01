@@ -214,7 +214,7 @@ fn add_all_rules(
     add_interface_match(&mut established, false, tunnel);
     established.add_expr(&nft_expr!(ct state));
     established.add_expr(&nft_expr!(
-        bitwise mask CT_STATE_ESTABLISHED_OR_RELATED.to_be(),
+        bitwise mask CT_STATE_ESTABLISHED_OR_RELATED,
         xor 0_u32
     ));
     established.add_expr(&nft_expr!(cmp != 0_u32));
