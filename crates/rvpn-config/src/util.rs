@@ -112,17 +112,31 @@ pub fn read_config_file(path: impl AsRef<std::path::Path>) -> Result<String, Con
     std::fs::read_to_string(path).map_err(ConfigError::Io)
 }
 
-/// Replace the top-level `server` value while preserving the rest of the TOML
-/// document, including comments and formatting.
+/// Replace the top-level `server` value and disable further endpoint resolution
+/// while preserving the rest of the TOML document, including comments/formatting.
 pub fn replace_client_server(input: &str, server: &str) -> String {
     let replacement = format!("server = {}", toml::Value::String(server.to_owned()));
+    let disable_resolution = "dns_replace = false";
     let mut output = String::with_capacity(input.len() + replacement.len());
-    let mut replaced = false;
+    let mut replaced_server = false;
+    let mut replaced_dns_replace = false;
     let mut in_section = false;
 
     for line in input.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if trimmed.starts_with('[') {
+            if !in_section {
+                if !replaced_server {
+                    output.push_str(&replacement);
+                    output.push('\n');
+                    replaced_server = true;
+                }
+                if !replaced_dns_replace {
+                    output.push_str(disable_resolution);
+                    output.push('\n');
+                    replaced_dns_replace = true;
+                }
+            }
             in_section = true;
         }
         if !in_section && trimmed.starts_with("server") {
@@ -131,15 +145,30 @@ pub fn replace_client_server(input: &str, server: &str) -> String {
                 let newline = if line.ends_with('\n') { "\n" } else { "" };
                 output.push_str(&replacement);
                 output.push_str(newline);
-                replaced = true;
+                replaced_server = true;
+                continue;
+            }
+        }
+        if !in_section && trimmed.starts_with("dns_replace") {
+            let after_key = &trimmed["dns_replace".len()..];
+            if after_key.trim_start().starts_with('=') {
+                let newline = if line.ends_with('\n') { "\n" } else { "" };
+                output.push_str(disable_resolution);
+                output.push_str(newline);
+                replaced_dns_replace = true;
                 continue;
             }
         }
         output.push_str(line);
     }
 
-    if !replaced {
-        output.insert_str(0, &format!("{replacement}\n"));
+    if !replaced_server {
+        output.push_str(&replacement);
+        output.push('\n');
+    }
+    if !replaced_dns_replace {
+        output.push_str(disable_resolution);
+        output.push('\n');
     }
     output
 }

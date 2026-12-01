@@ -121,9 +121,10 @@ server account because it records peer usage over time.
 `server` may be a hostname or numeric IP address. The client resolves it before
 installing the bootstrap kill switch and before setting up VPN routes. Set
 `dns_replace = true` to write the resolved IP back to the client config after
-resolution; the default is `false`, which keeps the hostname and resolves it
-again on each new connection. This is useful with dynamic DNS when the server's
-public address can change.
+resolution and turn `dns_replace` off. The saved config then uses the numeric
+endpoint on later connections. The default is `false`, which keeps the hostname
+and resolves it again on each new connection. This is useful with dynamic DNS
+when the server's public address can change.
 
 ```toml
 server = "vpn.example.net:9000"
