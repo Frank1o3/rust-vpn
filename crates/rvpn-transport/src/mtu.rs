@@ -25,6 +25,7 @@ pub const fn default_udp_payload_mtu(outer_is_ipv6: bool) -> usize {
 pub enum MtuChangeReason {
     PathMtuExceeded,
     SustainedInstability,
+    /// Reserved for a future authenticated path-MTU probe.
     ProbeUp,
     ProbeReverted,
 }
@@ -41,10 +42,7 @@ pub struct MtuSnapshot {
 #[derive(Debug)]
 struct MtuState {
     consecutive_failures: u32,
-    consecutive_successes: u32,
     last_change: Instant,
-    probe_candidate: Option<usize>,
-    probe_started: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -58,14 +56,9 @@ pub struct AdaptiveMtu {
 
 impl AdaptiveMtu {
     const FAILURE_THRESHOLD: u32 = 5;
-    const SUCCESS_THRESHOLD: u32 = 64;
     const MIN_CHANGE_INTERVAL: Duration = Duration::from_secs(5);
-    const PROBE_EVALUATION_WINDOW: Duration = Duration::from_secs(3);
-    const PROBE_SUCCESS_THRESHOLD: u32 = 16;
     const STEP_DOWN_NUMERATOR: usize = 9;
     const STEP_DOWN_DENOMINATOR: usize = 10;
-    const STEP_UP_NUMERATOR: usize = 1;
-    const STEP_UP_DENOMINATOR: usize = 8;
 
     pub fn new(target_mtu: usize, minimum_mtu: usize) -> Self {
         let target_mtu = target_mtu.max(1);
@@ -77,10 +70,7 @@ impl AdaptiveMtu {
             effective_mtu: AtomicUsize::new(target_mtu),
             state: Mutex::new(MtuState {
                 consecutive_failures: 0,
-                consecutive_successes: 0,
                 last_change: Instant::now(),
-                probe_candidate: None,
-                probe_started: None,
             }),
         }
     }
@@ -102,65 +92,25 @@ impl AdaptiveMtu {
     }
 
     pub fn snapshot(&self) -> MtuSnapshot {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         MtuSnapshot {
             target_mtu: self.target_mtu,
             effective_mtu: self.effective_mtu(),
             minimum_mtu: self.minimum_mtu,
             maximum_mtu: self.maximum_mtu,
-            probing: state.probe_candidate.is_some(),
+            // A successful local UDP send does not prove that the far end
+            // received the packet, so it cannot be used as an MTU probe.
+            probing: false,
         }
     }
 
     pub fn record_success(&self) -> Option<MtuChangeReason> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.consecutive_failures = 0;
-
-        if let Some(candidate) = state.probe_candidate {
-            state.consecutive_successes += 1;
-            let started = state.probe_started.unwrap_or_else(Instant::now);
-            if state.consecutive_successes >= Self::PROBE_SUCCESS_THRESHOLD
-                && started.elapsed() >= Self::PROBE_EVALUATION_WINDOW
-            {
-                self.effective_mtu.store(candidate, Ordering::Release);
-                state.probe_candidate = None;
-                state.probe_started = None;
-                state.consecutive_successes = 0;
-                state.last_change = Instant::now();
-                return Some(MtuChangeReason::ProbeUp);
-            }
-            return None;
-        }
-
-        state.consecutive_successes += 1;
-        if state.consecutive_successes >= Self::SUCCESS_THRESHOLD
-            && state.last_change.elapsed() >= Self::MIN_CHANGE_INTERVAL
-        {
-            let current = self.effective_mtu();
-            if current < self.target_mtu {
-                let gap = self.target_mtu - current;
-                let step = (gap * Self::STEP_UP_NUMERATOR / Self::STEP_UP_DENOMINATOR).max(1);
-                let candidate = (current + step).min(self.target_mtu);
-                state.probe_candidate = Some(candidate);
-                state.probe_started = Some(Instant::now());
-                state.consecutive_successes = 0;
-            }
-        }
         None
     }
 
     pub fn record_path_failure(&self) -> Option<MtuChangeReason> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.consecutive_successes = 0;
-
-        if state.probe_candidate.is_some() {
-            state.probe_candidate = None;
-            state.probe_started = None;
-            state.consecutive_failures = 0;
-            state.last_change = Instant::now();
-            return Some(MtuChangeReason::ProbeReverted);
-        }
-
         state.consecutive_failures += 1;
         if state.consecutive_failures >= Self::FAILURE_THRESHOLD
             && state.last_change.elapsed() >= Self::MIN_CHANGE_INTERVAL
@@ -181,10 +131,6 @@ impl AdaptiveMtu {
     pub fn record_oversized(&self, attempted: usize) -> Option<MtuChangeReason> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.consecutive_failures = 0;
-        state.consecutive_successes = 0;
-        state.probe_candidate = None;
-        state.probe_started = None;
-
         if state.last_change.elapsed() < Self::MIN_CHANGE_INTERVAL {
             return None;
         }
@@ -298,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn sustained_success_eventually_probes_upward_and_commits() {
+    fn local_send_success_does_not_increase_effective_mtu() {
         let mtu = AdaptiveMtu::new(1400, 576);
         expire_cooldown(&mtu);
         for _ in 0..AdaptiveMtu::FAILURE_THRESHOLD {
@@ -307,43 +253,27 @@ mod tests {
         let reduced = mtu.effective_mtu();
         assert!(reduced < 1400);
 
-        expire_cooldown(&mtu);
-        for _ in 0..AdaptiveMtu::SUCCESS_THRESHOLD {
+        for _ in 0..256 {
             mtu.record_success();
         }
-        assert!(mtu.snapshot().probing, "a probe should now be in flight");
-        assert_eq!(
-            mtu.effective_mtu(),
-            reduced,
-            "probing must not change effective MTU yet"
-        );
-
-        {
-            let mut state = mtu.state.lock().unwrap();
-            state.probe_started = Some(Instant::now() - AdaptiveMtu::PROBE_EVALUATION_WINDOW);
-        }
-        for _ in 0..AdaptiveMtu::PROBE_SUCCESS_THRESHOLD {
-            mtu.record_success();
-        }
-        assert!(mtu.effective_mtu() > reduced);
-        assert!(mtu.effective_mtu() <= 1400);
+        assert!(!mtu.snapshot().probing);
+        assert_eq!(mtu.effective_mtu(), reduced);
     }
 
     #[test]
-    fn failure_during_probe_reverts_it() {
+    fn path_failures_continue_reducing_mtu_without_success_based_probes() {
         let mtu = AdaptiveMtu::new(1400, 576);
         expire_cooldown(&mtu);
         for _ in 0..AdaptiveMtu::FAILURE_THRESHOLD {
             mtu.record_path_failure();
         }
         let reduced = mtu.effective_mtu();
-        expire_cooldown(&mtu);
-        for _ in 0..AdaptiveMtu::SUCCESS_THRESHOLD {
-            mtu.record_success();
-        }
-        assert!(mtu.snapshot().probing);
-        mtu.record_path_failure();
         assert!(!mtu.snapshot().probing);
-        assert_eq!(mtu.effective_mtu(), reduced);
+        expire_cooldown(&mtu);
+        for _ in 0..AdaptiveMtu::FAILURE_THRESHOLD {
+            mtu.record_path_failure();
+        }
+        assert!(!mtu.snapshot().probing);
+        assert!(mtu.effective_mtu() < reduced);
     }
 }
