@@ -1,14 +1,14 @@
 use anyhow::{Context, Result, bail};
 use rvpn_config::{CertificateAuthorityConfig, PeerIdentity, ServerConfig};
 use rvpn_core::SessionId;
-use rvpn_crypto::ObfuscationKey;
-use rvpn_interface::{InterfaceError, VirtualInterface};
-use rvpn_protocol::{HandshakeMessage, Packet, PacketKind};
+use rvpn_crypto::{AEAD_TAG_LEN, OBFUSCATION_OVERHEAD, ObfuscationKey};
+use rvpn_interface::{DEFAULT_MTU, DeviceMode, InterfaceError, VirtualInterface};
+use rvpn_protocol::{HEADER_LEN, HandshakeMessage, MtuProbe, Packet, PacketKind};
 use rvpn_routing::{
     DropReason, Links, Router, Verdict,
     packet::{ethernet_payload_ip, packet_destination, packet_source, prepare_forward},
 };
-use rvpn_transport::{OutboundQueue, SendOptions, TransportError, UdpTransport};
+use rvpn_transport::{MtuProbeCandidate, OutboundQueue, SendOptions, TransportError, UdpTransport};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
@@ -37,6 +37,38 @@ fn wrap(encoded: bytes::Bytes, obfuscation: Option<&ObfuscationKey>) -> Result<b
     })
 }
 
+fn seal_mtu_probe(
+    peer: &mut ActivePeer,
+    kind: PacketKind,
+    candidate: MtuProbeCandidate,
+    obfuscation: Option<&ObfuscationKey>,
+) -> Result<bytes::Bytes> {
+    let wrapper_base = if obfuscation.is_some() { 13 } else { 0 };
+    let plaintext_size = candidate
+        .datagram_size
+        .checked_sub(HEADER_LEN + AEAD_TAG_LEN + wrapper_base)
+        .context("MTU probe target is smaller than protocol overhead")?;
+    if plaintext_size < MtuProbe::ENCODED_LEN {
+        bail!("MTU probe target cannot hold its control payload");
+    }
+    let mut plaintext = vec![0; plaintext_size];
+    let probe = MtuProbe {
+        nonce: candidate.nonce,
+        datagram_size: u16::try_from(candidate.datagram_size)
+            .context("MTU probe candidate exceeds the protocol field")?,
+    };
+    plaintext[..MtuProbe::ENCODED_LEN].copy_from_slice(&probe.encode());
+    let encoded = peer.session.seal(kind, &plaintext)?.encode();
+    let wire = match obfuscation {
+        Some(key) => key.wrap_to_size(&encoded, candidate.datagram_size)?,
+        None => encoded,
+    };
+    if wire.len() != candidate.datagram_size {
+        bail!("MTU probe did not reach its target datagram size");
+    }
+    Ok(wire)
+}
+
 fn peer_queue_key(peer: &ActivePeer) -> [u8; 16] {
     let mut first = std::collections::hash_map::DefaultHasher::new();
     peer.identity.name.hash(&mut first);
@@ -49,6 +81,31 @@ fn peer_queue_key(peer: &ActivePeer) -> [u8; 16] {
     key[..8].copy_from_slice(&first.finish().to_be_bytes());
     key[8..].copy_from_slice(&second.finish().to_be_bytes());
     key
+}
+
+async fn update_server_tunnel_mtu(
+    tun: Option<&VirtualInterface>,
+    tap: Option<&VirtualInterface>,
+    active: &HashMap<SessionId, ActivePeer>,
+    initial_wire_mtu: usize,
+    wire_overhead: usize,
+    maximum_inner_mtu: u16,
+) {
+    let confirmed_wire_mtu = active
+        .values()
+        .map(|peer| peer.tx_mtu.effective_mtu())
+        .min()
+        .unwrap_or(initial_wire_mtu);
+    let inner_mtu = confirmed_wire_mtu
+        .saturating_sub(wire_overhead)
+        .clamp(576, usize::from(maximum_inner_mtu)) as u16;
+    for device in tun.into_iter().chain(tap) {
+        if device.mtu() != inner_mtu
+            && let Err(error) = device.set_mtu(inner_mtu).await
+        {
+            tracing::warn!(interface = %device.name(), mtu = inner_mtu, %error, "could not update server tunnel MTU");
+        }
+    }
 }
 
 async fn send_wire(
@@ -89,6 +146,11 @@ fn seal_and_queue(
         }
     };
     let wire_bytes = wire.len();
+    if wire_bytes > peer.tx_mtu.effective_mtu() {
+        peer.stats.record_drop();
+        tracing::debug!(peer = %peer.identity.name, wire_bytes, mtu = peer.tx_mtu.effective_mtu(), "dropping packet above this peer's confirmed send MTU");
+        return None;
+    }
     if let Err(error) = outbound.try_enqueue_for_peer(peer_queue_key(peer), peer.endpoint, wire) {
         transport.record_dropped_backpressure();
         if matches!(kind, PacketKind::Data | PacketKind::DataTap) {
@@ -450,6 +512,7 @@ pub async fn run_server_loop(
     let rx_rate_bytes_per_sec = config.limits.rx_mib_per_sec.saturating_mul(1024 * 1024);
     let (outbound, mut outbound_rx) = OutboundQueue::new_with_rate(1024, tx_rate_bytes_per_sec);
     let mut sweep = interval(Duration::from_secs(10));
+    let mut mtu_probe_tick = interval(Duration::from_secs(1));
     let mut stats_log = interval(Duration::from_secs(60));
     let mut status_tick = interval(Duration::from_secs(1));
     let mut usage_tick = tokio::time::interval_at(
@@ -474,6 +537,31 @@ pub async fn run_server_loop(
     });
     let mut previous_status: HashMap<SessionId, (Instant, u64, u64)> = HashMap::new();
     let idle_timeout = config.liveness.timeout();
+    let frame_overhead = match config.interface.mode() {
+        DeviceMode::Tun => 0,
+        DeviceMode::Tap | DeviceMode::Both => 18,
+    };
+    let wire_overhead = frame_overhead
+        + HEADER_LEN
+        + AEAD_TAG_LEN
+        + if obfuscation.is_some() {
+            OBFUSCATION_OVERHEAD
+        } else {
+            0
+        };
+    let initial_wire_mtu = transport
+        .config()
+        .initial_datagram_size
+        .unwrap_or(transport.effective_mtu());
+    let maximum_inner_mtu = config.interface.mtu.unwrap_or(DEFAULT_MTU).min(
+        u16::try_from(
+            transport
+                .config()
+                .max_datagram_size
+                .saturating_sub(wire_overhead),
+        )
+        .unwrap_or(u16::MAX),
+    );
     let rekey_grace_period = config.rekey.grace_period();
     let mut recv_errors = 0u32;
     #[cfg(unix)]
@@ -544,6 +632,32 @@ pub async fn run_server_loop(
                             router.unregister(id);
                         }
                     }
+                }
+                _ = mtu_probe_tick.tick() => {
+                    for peer in active.values_mut() {
+                        if let Some(candidate) = peer.tx_mtu.begin_probe() {
+                            match seal_mtu_probe(peer, PacketKind::MtuProbe, candidate, obfuscation) {
+                                Ok(wire) => {
+                                    if let Err(error) = transport.send_probe_to(peer.endpoint, wire, SendOptions::default()).await {
+                                        peer.tx_mtu.record_failure(candidate.datagram_size);
+                                        tracing::debug!(peer = %peer.identity.name, %error, size = candidate.datagram_size, "server MTU growth probe send failed");
+                                    }
+                                }
+                                Err(error) => {
+                                    peer.tx_mtu.record_failure(candidate.datagram_size);
+                                    tracing::debug!(peer = %peer.identity.name, %error, "could not construct server MTU probe");
+                                }
+                            }
+                        }
+                    }
+                    update_server_tunnel_mtu(
+                        tun.as_ref(),
+                        tap.as_ref(),
+                        &active,
+                        initial_wire_mtu,
+                        wire_overhead,
+                        maximum_inner_mtu,
+                    ).await;
                 }
                 _ = stats_log.tick() => {
                     for peer in active.values() {
@@ -655,12 +769,25 @@ pub async fn run_server_loop(
                 }
                 queued = outbound_rx.recv() => {
                     if let Some(datagram) = queued {
-                        if let Some(key) = datagram.peer_key
+                        let wire_len = datagram.payload.len();
+                        let result = if let Some(key) = datagram.peer_key
                             && let Some(peer) = active.values_mut().find(|peer| peer_queue_key(peer) == key)
                         {
                             peer.stats.record_queue_delay(datagram.queue_delay);
-                        }
-                        if let Err(e) = send_wire(&transport, datagram.peer, datagram.payload).await {
+                            let result = transport.send_to_limited(
+                                datagram.peer,
+                                datagram.payload,
+                                SendOptions::default(),
+                                peer.tx_mtu.effective_mtu(),
+                            ).await;
+                            if matches!(&result, Err(TransportError::PathMtuExceeded { .. })) {
+                                peer.tx_mtu.record_failure(wire_len);
+                            }
+                            result.map(|_| ())
+                        } else {
+                            send_wire(&transport, datagram.peer, datagram.payload).await.map(|_| ())
+                        };
+                        if let Err(e) = result {
                             tracing::debug!(%e, "queued datagram send failed");
                         }
                     }
@@ -759,7 +886,16 @@ pub async fn run_server_loop(
                         }
                         PacketKind::Handshake | PacketKind::Rekey if packet.header.sequence == 1 => {
                             let finish_session_id = packet.header.session_id;
-                            for evicted in finish_pending(&mut pending, &mut active, datagram.peer, packet, rekey_grace_period, rx_rate_bytes_per_sec) {
+                            for evicted in finish_pending(
+                                &mut pending,
+                                &mut active,
+                                datagram.peer,
+                                packet,
+                                rekey_grace_period,
+                                rx_rate_bytes_per_sec,
+                                transport.config().max_datagram_size,
+                                initial_wire_mtu,
+                            ) {
                                 router.unregister(evicted);
                             }
                             register_new_peers(&mut router, &active);
@@ -824,6 +960,39 @@ pub async fn run_server_loop(
                                         "could not start rekey"
                                     );
                                 }
+                            }
+                        }
+                        PacketKind::MtuProbe => {
+                            let session_id = packet.header.session_id;
+                            if let Some(peer) = active.get_mut(&session_id)
+                                && peer.endpoint == datagram.peer
+                                && let Ok(plaintext) = peer.session.open(packet)
+                                && let Ok(probe) = MtuProbe::decode(&plaintext)
+                                && usize::from(probe.datagram_size) == wire_bytes
+                                && peer.rx_mtu.observe_received(wire_bytes)
+                            {
+                                peer.last_rx = std::time::Instant::now();
+                                let ack = peer.session.seal(PacketKind::MtuProbeAck, &probe.encode())?;
+                                if let Err(error) = send_wire(
+                                    &transport,
+                                    peer.endpoint,
+                                    wrap(ack.encode(), obfuscation)?,
+                                ).await {
+                                    tracing::debug!(peer = %peer.identity.name, %error, "server MTU probe acknowledgement send failed");
+                                }
+                            }
+                        }
+                        PacketKind::MtuProbeAck => {
+                            let session_id = packet.header.session_id;
+                            if let Some(peer) = active.get_mut(&session_id)
+                                && peer.endpoint == datagram.peer
+                                && let Ok(plaintext) = peer.session.open(packet)
+                                && let Ok(probe) = MtuProbe::decode(&plaintext)
+                                && peer.tx_mtu.acknowledge(probe.nonce, usize::from(probe.datagram_size))
+                            {
+                                peer.last_rx = std::time::Instant::now();
+                                transport.confirm_probe_size(usize::from(probe.datagram_size));
+                                tracing::debug!(peer = %peer.identity.name, mtu = probe.datagram_size, "server path MTU probe acknowledged");
                             }
                         }
                         PacketKind::Keepalive => {

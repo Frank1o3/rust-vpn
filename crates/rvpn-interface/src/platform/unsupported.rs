@@ -15,6 +15,7 @@ impl VirtualInterface {
         _: std::os::fd::RawFd,
         _: String,
         _: u16,
+        _: u16,
         _: DeviceMode,
     ) -> Result<Self, InterfaceError> {
         Err(InterfaceError::UnsupportedPlatform)
@@ -26,6 +27,10 @@ impl VirtualInterface {
 
     pub const fn mtu(&self) -> u16 {
         0
+    }
+
+    pub async fn set_mtu(&self, _: u16) -> Result<(), InterfaceError> {
+        Err(InterfaceError::UnsupportedPlatform)
     }
 
     pub const fn mode(&self) -> DeviceMode {

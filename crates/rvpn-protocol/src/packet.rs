@@ -2,7 +2,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use rvpn_core::{PROTOCOL_VERSION, ProtocolVersion, SessionId};
 use thiserror::Error;
 
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 pub const HEADER_LEN: usize = 1 + 1 + 4 + 8 + SessionId::LENGTH;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,6 +14,8 @@ pub enum PacketKind {
     Close = 4,
     DataTap = 5,
     Keepalive = 6,
+    MtuProbe = 7,
+    MtuProbeAck = 8,
 }
 
 impl TryFrom<u8> for PacketKind {
@@ -27,8 +29,52 @@ impl TryFrom<u8> for PacketKind {
             4 => Ok(Self::Close),
             5 => Ok(Self::DataTap),
             6 => Ok(Self::Keepalive),
+            7 => Ok(Self::MtuProbe),
+            8 => Ok(Self::MtuProbeAck),
             _ => Err(ProtocolError::UnknownPacketKind(value)),
         }
+    }
+}
+
+/// Authenticated payload shared by MTU probes and acknowledgements.
+/// Probe packets append authenticated padding to reach `datagram_size` on wire.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MtuProbe {
+    pub nonce: u64,
+    pub datagram_size: u16,
+}
+
+impl MtuProbe {
+    pub const ENCODED_LEN: usize = 10;
+
+    pub fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let mut output = [0; Self::ENCODED_LEN];
+        output[..8].copy_from_slice(&self.nonce.to_be_bytes());
+        output[8..].copy_from_slice(&self.datagram_size.to_be_bytes());
+        output
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, ProtocolError> {
+        if input.len() < Self::ENCODED_LEN {
+            return Err(ProtocolError::InvalidMtuProbe);
+        }
+        let nonce = u64::from_be_bytes(
+            input[..8]
+                .try_into()
+                .map_err(|_| ProtocolError::InvalidMtuProbe)?,
+        );
+        let datagram_size = u16::from_be_bytes(
+            input[8..10]
+                .try_into()
+                .map_err(|_| ProtocolError::InvalidMtuProbe)?,
+        );
+        if datagram_size == 0 || input[Self::ENCODED_LEN..].iter().any(|byte| *byte != 0) {
+            return Err(ProtocolError::InvalidMtuProbe);
+        }
+        Ok(Self {
+            nonce,
+            datagram_size,
+        })
     }
 }
 
@@ -104,6 +150,8 @@ pub enum ProtocolError {
     UnknownPacketKind(u8),
     #[error("invalid handshake message")]
     InvalidHandshake,
+    #[error("invalid MTU probe payload")]
+    InvalidMtuProbe,
 }
 
 #[cfg(test)]
@@ -138,6 +186,24 @@ mod tests {
         assert_eq!(
             Packet::decode(Bytes::copy_from_slice(&bytes)),
             Err(ProtocolError::UnknownPacketKind(99))
+        );
+    }
+
+    #[test]
+    fn mtu_probe_round_trips_and_rejects_nonzero_padding() {
+        let probe = MtuProbe {
+            nonce: 0x1234_5678_9abc_def0,
+            datagram_size: 1280,
+        };
+        assert_eq!(MtuProbe::decode(&probe.encode()), Ok(probe));
+
+        let mut padded = probe.encode().to_vec();
+        padded.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(MtuProbe::decode(&padded), Ok(probe));
+        padded[10] = 1;
+        assert_eq!(
+            MtuProbe::decode(&padded),
+            Err(ProtocolError::InvalidMtuProbe)
         );
     }
 

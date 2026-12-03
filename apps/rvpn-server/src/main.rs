@@ -90,7 +90,9 @@ async fn main() -> Result<()> {
     let transport = UdpTransport::open(TransportConfig {
         local_address: config.bind,
         remote_address: None,
-        max_datagram_size: usize::from(mtu) + wire_overhead,
+        max_datagram_size: (usize::from(requested_mtu) + wire_overhead)
+            .min(rvpn_transport::MAX_UDP_PAYLOAD_SIZE),
+        initial_datagram_size: Some(usize::from(mtu) + wire_overhead),
     })
     .await?;
 
@@ -99,6 +101,7 @@ async fn main() -> Result<()> {
             let dev = VirtualInterface::create(TunConfig {
                 name: config.interface.name.clone(),
                 mtu,
+                max_mtu: Some(requested_mtu),
                 mode: DeviceMode::Tun,
             })
             .await?;
@@ -108,6 +111,7 @@ async fn main() -> Result<()> {
             let dev = VirtualInterface::create(TunConfig {
                 name: config.interface.name.clone(),
                 mtu,
+                max_mtu: Some(requested_mtu),
                 mode: DeviceMode::Tap,
             })
             .await?;
@@ -125,12 +129,14 @@ async fn main() -> Result<()> {
             let tun_dev = VirtualInterface::create(TunConfig {
                 name: tun_name,
                 mtu,
+                max_mtu: Some(requested_mtu),
                 mode: DeviceMode::Tun,
             })
             .await?;
             let tap_dev = VirtualInterface::create(TunConfig {
                 name: tap_name,
                 mtu,
+                max_mtu: Some(requested_mtu),
                 mode: DeviceMode::Tap,
             })
             .await?;

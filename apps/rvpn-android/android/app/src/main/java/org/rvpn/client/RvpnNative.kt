@@ -107,6 +107,7 @@ object RvpnNative {
         obfuscationKeyHex: String,
         tunFd: Int,
         mtu: Int,
+        maxMtu: Int,
         rekeyPacketLimit: Long,
         retryIntervalMs: Long,
         retryLimit: Int,

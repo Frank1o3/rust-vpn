@@ -2,7 +2,7 @@ use rvpn_config::{CertificateAuthorityConfig, PeerIdentity};
 use rvpn_core::SessionId;
 use rvpn_crypto::ObfuscationKey;
 use rvpn_protocol::{Packet, PacketKind, ProtectedSession, ResponderHandshake};
-use rvpn_transport::{SendOptions, UdpTransport};
+use rvpn_transport::{MtuProbeTracker, SendOptions, UdpTransport};
 use std::{collections::HashMap, net::SocketAddr, time::Instant};
 
 pub struct ActivePeer {
@@ -13,6 +13,8 @@ pub struct ActivePeer {
     pub last_rekey_request: Option<Instant>,
     pub stats: PeerStats,
     pub rx_limiter: PeerRateLimiter,
+    pub tx_mtu: MtuProbeTracker,
+    pub rx_mtu: MtuProbeTracker,
 }
 
 /// Token bucket used to police authenticated inbound payloads per peer.
@@ -123,6 +125,9 @@ impl ActivePeer {
         session: ProtectedSession,
         endpoint: SocketAddr,
         rx_rate_bytes_per_sec: u64,
+        target_mtu: usize,
+        initial_tx_mtu: usize,
+        initial_rx_mtu: usize,
     ) -> Self {
         Self {
             identity,
@@ -132,6 +137,8 @@ impl ActivePeer {
             last_rekey_request: None,
             stats: PeerStats::default(),
             rx_limiter: PeerRateLimiter::new(rx_rate_bytes_per_sec),
+            tx_mtu: MtuProbeTracker::new(target_mtu, initial_tx_mtu),
+            rx_mtu: MtuProbeTracker::new(target_mtu, initial_rx_mtu),
         }
     }
 }

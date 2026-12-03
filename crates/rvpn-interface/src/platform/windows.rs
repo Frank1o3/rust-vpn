@@ -1,6 +1,12 @@
 use crate::{DeviceMode, InterfaceError, TunConfig};
 use bytes::Bytes;
-use std::{sync::Arc, thread};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
+    thread,
+};
 use tokio::sync::{Mutex, mpsc};
 
 const DEFAULT_ADAPTER_NAME: &str = "RVPN";
@@ -11,7 +17,8 @@ pub struct VirtualInterface {
     adapter: Arc<wintun::Adapter>,
     session: Arc<wintun::Session>,
     name: String,
-    mtu: u16,
+    mtu: Arc<AtomicU16>,
+    max_mtu: u16,
     mode: DeviceMode,
     receive_rx: Mutex<mpsc::Receiver<Result<Bytes, InterfaceError>>>,
     reader: Option<thread::JoinHandle<()>>,
@@ -56,6 +63,8 @@ impl VirtualInterface {
 
         let (receive_tx, receive_rx) = mpsc::channel(256);
         let reader_session = Arc::clone(&session);
+        let reader_mtu = Arc::new(AtomicU16::new(mtu));
+        let thread_mtu = Arc::clone(&reader_mtu);
         let reader = thread::Builder::new()
             .name(format!("rvpn-wintun-rx-{name}"))
             .spawn(move || {
@@ -63,7 +72,9 @@ impl VirtualInterface {
                     match reader_session.receive_blocking() {
                         Ok(packet) => {
                             let bytes = Bytes::copy_from_slice(packet.bytes());
-                            let result = validate_packet(&bytes, mtu).map(|_| bytes);
+                            let result =
+                                validate_packet(&bytes, thread_mtu.load(Ordering::Acquire))
+                                    .map(|_| bytes);
                             if receive_tx.blocking_send(result).is_err() {
                                 break;
                             }
@@ -83,7 +94,8 @@ impl VirtualInterface {
             adapter,
             session,
             name,
-            mtu,
+            mtu: reader_mtu,
+            max_mtu: config.max_mtu.unwrap_or(mtu),
             mode: DeviceMode::Tun,
             receive_rx: Mutex::new(receive_rx),
             reader: Some(reader),
@@ -94,8 +106,21 @@ impl VirtualInterface {
         &self.name
     }
 
-    pub const fn mtu(&self) -> u16 {
-        self.mtu
+    pub fn mtu(&self) -> u16 {
+        self.mtu.load(Ordering::Acquire)
+    }
+
+    pub async fn set_mtu(&self, mtu: u16) -> Result<(), InterfaceError> {
+        if mtu < 576 || mtu > self.max_mtu {
+            return Err(InterfaceError::InvalidMtu(mtu));
+        }
+        let adapter = Arc::clone(&self.adapter);
+        tokio::task::spawn_blocking(move || adapter.set_mtu(usize::from(mtu)))
+            .await
+            .map_err(join_error)?
+            .map_err(wintun_error)?;
+        self.mtu.store(mtu, Ordering::Release);
+        Ok(())
     }
 
     pub const fn mode(&self) -> DeviceMode {
@@ -113,7 +138,7 @@ impl VirtualInterface {
     }
 
     pub async fn send(&self, packet: &[u8]) -> Result<(), InterfaceError> {
-        validate_packet(packet, self.mtu)?;
+        validate_packet(packet, self.mtu())?;
 
         let session = Arc::clone(&self.session);
         let packet = packet.to_vec();

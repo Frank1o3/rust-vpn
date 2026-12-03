@@ -41,6 +41,7 @@ pub async fn create_client_devices(
             match VirtualInterface::attach(TunConfig {
                 name: Some(tun_name.clone()),
                 mtu,
+                max_mtu: Some(config.interface.mtu.unwrap_or(mtu)),
                 mode: DeviceMode::Tun,
             })
             .await
@@ -60,14 +61,16 @@ pub async fn create_client_devices(
             Some(client_interface_name(Some(&tun_name), true))
         }
     });
+    let max_mtu = config.interface.mtu.unwrap_or(mtu);
     let (tun, tap) =
-        create_native_client_devices(mode, mtu, &tun_name, tap_name.as_deref()).await?;
+        create_native_client_devices(mode, mtu, max_mtu, &tun_name, tap_name.as_deref()).await?;
     Ok((tun, tap, false))
 }
 
 async fn create_native_client_devices(
     mode: DeviceMode,
     mtu: u16,
+    max_mtu: u16,
     tun_name: &str,
     tap_name: Option<&str>,
 ) -> Result<(Option<VirtualInterface>, Option<VirtualInterface>)> {
@@ -76,6 +79,7 @@ async fn create_native_client_devices(
             VirtualInterface::create(TunConfig {
                 name: Some(tun_name.to_owned()),
                 mtu,
+                max_mtu: Some(max_mtu),
                 mode: DeviceMode::Tun,
             })
             .await?,
@@ -91,6 +95,7 @@ async fn create_native_client_devices(
                     .to_owned(),
             ),
             mtu,
+            max_mtu: Some(max_mtu),
             mode: DeviceMode::Tap,
         })
         .await

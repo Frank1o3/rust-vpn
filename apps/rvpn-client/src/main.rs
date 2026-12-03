@@ -218,7 +218,9 @@ async fn run_client_inner(
     let transport = UdpTransport::open(TransportConfig {
         local_address: local_bind,
         remote_address: None,
-        max_datagram_size: usize::from(mtu) + wire_overhead,
+        max_datagram_size: (usize::from(requested_mtu) + wire_overhead)
+            .min(rvpn_transport::MAX_UDP_PAYLOAD_SIZE),
+        initial_datagram_size: Some(usize::from(mtu) + wire_overhead),
     })
     .await?;
 

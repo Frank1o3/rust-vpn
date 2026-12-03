@@ -3,7 +3,7 @@
     edition.workspace=true
     license.workspace=true
     name="rvpn-server"
-    version.workspace=true
+    version="0.3.7"
 
 [dependencies]
     anyhow.workspace=true

@@ -7,6 +7,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, RawFd},
         unix::fs::OpenOptionsExt,
     },
+    sync::atomic::{AtomicU16, Ordering},
 };
 use tokio::io::unix::AsyncFd;
 
@@ -47,7 +48,8 @@ impl IfReq {
 pub struct VirtualInterface {
     file: AsyncFd<File>,
     name: String,
-    mtu: u16,
+    mtu: AtomicU16,
+    max_mtu: u16,
     mode: DeviceMode,
 }
 
@@ -88,7 +90,8 @@ impl VirtualInterface {
         Ok(Self {
             file: register_file(file)?,
             name,
-            mtu: config.mtu,
+            mtu: AtomicU16::new(config.mtu),
+            max_mtu: config.max_mtu.unwrap_or(config.mtu),
             mode: config.mode,
         })
     }
@@ -134,7 +137,8 @@ impl VirtualInterface {
         Ok(Self {
             file: register_file(file)?,
             name: name.to_owned(),
-            mtu: config.mtu,
+            mtu: AtomicU16::new(config.mtu),
+            max_mtu: config.max_mtu.unwrap_or(config.mtu),
             mode: config.mode,
         })
     }
@@ -149,19 +153,24 @@ impl VirtualInterface {
         fd: RawFd,
         name: String,
         mtu: u16,
+        max_mtu: u16,
         mode: DeviceMode,
     ) -> Result<Self, InterfaceError> {
+        let file = unsafe { File::from_raw_fd(fd) };
+        if mtu < 576 || max_mtu < mtu {
+            return Err(InterfaceError::InvalidMtu(max_mtu));
+        }
         unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
+            let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
             if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
         }
-        let file = unsafe { File::from_raw_fd(fd) };
         Ok(Self {
             file: register_file(file)?,
             name,
-            mtu,
+            mtu: AtomicU16::new(mtu),
+            max_mtu,
             mode,
         })
     }
@@ -170,8 +179,18 @@ impl VirtualInterface {
         &self.name
     }
 
-    pub const fn mtu(&self) -> u16 {
-        self.mtu
+    pub fn mtu(&self) -> u16 {
+        self.mtu.load(Ordering::Acquire)
+    }
+
+    pub async fn set_mtu(&self, mtu: u16) -> Result<(), InterfaceError> {
+        if mtu < 576 || mtu > self.max_mtu {
+            return Err(InterfaceError::InvalidMtu(mtu));
+        }
+        #[cfg(target_os = "linux")]
+        set_mtu(&self.name, mtu)?;
+        self.mtu.store(mtu, Ordering::Release);
+        Ok(())
     }
 
     pub const fn mode(&self) -> DeviceMode {
@@ -179,10 +198,11 @@ impl VirtualInterface {
     }
 
     pub async fn recv(&self) -> Result<Bytes, InterfaceError> {
+        let mtu = self.mtu();
         let max_packet_len = if self.mode == DeviceMode::Tap {
-            self.mtu as usize + 18
+            self.max_mtu as usize + 18
         } else {
-            self.mtu as usize
+            self.max_mtu as usize
         };
 
         let capacity = max_packet_len + 1;
@@ -208,7 +228,7 @@ impl VirtualInterface {
                     }
 
                     let bytes = buffer.split().freeze();
-                    validate_packet(&bytes, self.mtu, self.mode)?;
+                    validate_packet(&bytes, mtu, self.mode)?;
                     return Ok(bytes);
                 }
                 Ok(Err(error)) => return Err(error.into()),
@@ -221,7 +241,7 @@ impl VirtualInterface {
     }
 
     pub async fn send(&self, packet: &[u8]) -> Result<(), InterfaceError> {
-        validate_packet(packet, self.mtu, self.mode)?;
+        validate_packet(packet, self.mtu(), self.mode)?;
         loop {
             let mut ready = self.file.writable().await?;
             match ready.try_io(|file| {
@@ -371,7 +391,7 @@ mod tests {
         // SAFETY: the socketpair owns both descriptors, and ownership of `fds[0]` is transferred
         // to the virtual interface for the duration of the test.
         let dev = unsafe {
-            VirtualInterface::from_raw_fd(fds[0], "test-tun".into(), 1400, DeviceMode::Tun)
+            VirtualInterface::from_raw_fd(fds[0], "test-tun".into(), 1400, 1400, DeviceMode::Tun)
         }
         .unwrap();
         assert_eq!(dev.name(), "test-tun");

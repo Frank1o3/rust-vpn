@@ -20,7 +20,10 @@ if they predate source-address routing support.
 
 The outer UDP packet was too large. Confirm both sides use current binaries and
 look for the startup MTU-clamp warning. PPPoE, mobile, and other smaller paths
-may require a lower configured MTU.
+may require a lower configured MTU. If a path later becomes able to carry
+larger packets, authenticated size probes wait 30 seconds after a reduction and
+then raise the limit in small steps only after the other endpoint acknowledges
+the exact probe size.
 
 ## `RTNETLINK answers: Invalid argument` when adding IPv6
 

@@ -8,6 +8,7 @@ pub struct TransportConfig {
     pub local_address: SocketAddr,
     pub remote_address: Option<SocketAddr>,
     pub max_datagram_size: usize,
+    pub initial_datagram_size: Option<usize>,
 }
 
 impl TransportConfig {
@@ -16,6 +17,7 @@ impl TransportConfig {
             local_address,
             remote_address: None,
             max_datagram_size: 1200,
+            initial_datagram_size: None,
         }
     }
 
@@ -24,6 +26,14 @@ impl TransportConfig {
             return Err(TransportError::InvalidDatagramSize {
                 size: self.max_datagram_size,
                 maximum: MAX_UDP_PAYLOAD_SIZE,
+            });
+        }
+        if let Some(size) = self.initial_datagram_size
+            && (size == 0 || size > self.max_datagram_size)
+        {
+            return Err(TransportError::InvalidDatagramSize {
+                size,
+                maximum: self.max_datagram_size,
             });
         }
         Ok(())

@@ -6,7 +6,7 @@ pub use state::{GuiSnapshot, GuiState, GuiStateHandle, format_bytes, format_dura
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SessionId([u8; Self::LENGTH]);
 
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(31, 1);
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(32, 1);
 
 impl SessionId {
     pub const LENGTH: usize = 16;
@@ -115,7 +115,7 @@ fn protocol_version_handles_minor_revision() {
 
 #[test]
 fn domain_uses_current_protocol_version() {
-    assert_eq!(domain(b"/handshake/cookie"), b"rvpn-v3.1/handshake/cookie");
+    assert_eq!(domain(b"/handshake/cookie"), b"rvpn-v3.2/handshake/cookie");
 }
 
 #[test]

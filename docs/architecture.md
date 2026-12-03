@@ -95,6 +95,13 @@ TOML request so a worst-case packet fits a standard 1500-byte path. With
 obfuscation and an IPv4 endpoint, a requested 1400-byte MTU currently becomes
 1317 bytes. IPv6-capable Linux links must remain at least MTU 1280.
 
-Path MTU is also adaptive at runtime (`rvpn-transport::AdaptiveMtu`): sustained
-send failures step the effective MTU down, and sustained success gradually
-probes it back up toward the configured target.
+Path MTU is adaptive independently in each direction. A local send-size error
+reduces that direction immediately. Growth waits 30 seconds after a change and
+then sends an authenticated probe padded to the exact candidate UDP payload
+size. The sender grows only after the receiver returns a matching authenticated
+acknowledgement; a received probe also proves that receive direction. Probes
+advance in 64-byte steps, allow only one outstanding candidate, and wait through
+a timeout cooldown before retrying. The client interface MTU follows the lower
+of its confirmed send and receive paths. Server send limits are tracked per
+peer. The packet additions use protocol version 3.2, which is incompatible
+with older clients and servers.

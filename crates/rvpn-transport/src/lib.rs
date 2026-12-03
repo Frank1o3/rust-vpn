@@ -18,7 +18,10 @@ pub use error::TransportError;
 pub use events::{EventTransport, TransportEvent, TransportEvents};
 pub use keepalive::{KeepaliveScheduler, random_keepalive_len, random_keepalive_payload};
 pub use metrics::{MetricsSnapshot, TransportMetrics};
-pub use mtu::{AdaptiveMtu, MtuChangeReason, MtuSnapshot, default_udp_payload_mtu};
+pub use mtu::{
+    AdaptiveMtu, MtuChangeReason, MtuProbeCandidate, MtuProbeTracker, MtuSnapshot,
+    default_udp_payload_mtu,
+};
 pub use packet::{PacketId, ReceivedDatagram, RecvMeta, TransportPacket};
 pub use transport::{TransportTuning, UdpTransport};
 
@@ -27,6 +30,7 @@ mod tests {
     use super::*;
     use bytes::{Bytes, BytesMut};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tokio::net::UdpSocket;
     use tokio::time::{Duration, timeout};
 
     fn localhost() -> SocketAddr {
@@ -130,6 +134,40 @@ mod tests {
         assert_eq!(snapshot.target_mtu, 1400);
         assert_eq!(snapshot.maximum_mtu, 1400);
         assert!(snapshot.minimum_mtu <= 1400);
+    }
+
+    #[tokio::test]
+    async fn authenticated_probe_send_can_exceed_initial_effective_mtu() {
+        let receiver = UdpSocket::bind(localhost()).await.unwrap();
+        let mut config = TransportConfig::new(localhost());
+        config.max_datagram_size = 128;
+        config.initial_datagram_size = Some(64);
+        let sender = UdpTransport::open_with_tuning(
+            config,
+            TransportTuning {
+                minimum_mtu: Some(1),
+                ..TransportTuning::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sender.effective_mtu(), 64);
+
+        let probe = Bytes::from(vec![0x5a; 96]);
+        let sent = sender
+            .send_probe_to(
+                receiver.local_addr().unwrap(),
+                probe.clone(),
+                SendOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent, probe.len());
+        let mut received = [0; 128];
+        let length = receiver.recv(&mut received).await.unwrap();
+        assert_eq!(length, probe.len());
+        assert!(sender.confirm_probe_size(96));
+        assert_eq!(sender.effective_mtu(), 96);
     }
 
     #[tokio::test]

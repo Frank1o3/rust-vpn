@@ -30,15 +30,29 @@ impl ObfuscationKey {
     }
 
     pub fn wrap(&self, inner: &[u8]) -> Result<Bytes, CryptoError> {
-        let mut nonce = [0u8; NONCE_LEN];
-        SysRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(CryptoError::Randomness)?;
         let mut pad_selector = [0u8; 1];
         SysRng
             .try_fill_bytes(&mut pad_selector)
             .map_err(CryptoError::Randomness)?;
         let padding_len = (pad_selector[0] as usize) % (MAX_PADDING + 1);
+        self.wrap_with_padding(inner, padding_len)
+    }
+
+    /// Wrap a payload with enough padding to reach an exact datagram size.
+    /// This is used by authenticated path-MTU probes.
+    pub fn wrap_to_size(&self, inner: &[u8], target_size: usize) -> Result<Bytes, CryptoError> {
+        let padding_len = target_size
+            .checked_sub(inner.len() + NONCE_LEN + 1)
+            .filter(|padding_len| *padding_len <= MAX_PADDING)
+            .ok_or(CryptoError::InvalidObfuscatedDatagramSize)?;
+        self.wrap_with_padding(inner, padding_len)
+    }
+
+    fn wrap_with_padding(&self, inner: &[u8], padding_len: usize) -> Result<Bytes, CryptoError> {
+        let mut nonce = [0u8; NONCE_LEN];
+        SysRng
+            .try_fill_bytes(&mut nonce)
+            .map_err(CryptoError::Randomness)?;
         let mut padding = vec![0u8; padding_len];
         SysRng
             .try_fill_bytes(&mut padding)
@@ -90,6 +104,20 @@ mod tests {
         assert_ne!(a, b, "nonce and padding must vary per call");
         assert_eq!(key.unwrap(&a).unwrap(), b"handshake bytes"[..]);
         assert_eq!(key.unwrap(&b).unwrap(), b"handshake bytes"[..]);
+    }
+
+    #[test]
+    fn wraps_probe_to_exact_wire_size() {
+        let key = ObfuscationKey::from_bytes([7; 32]);
+        let payload = b"encrypted probe";
+        let target = payload.len() + NONCE_LEN + 1 + 48;
+        let wrapped = key.wrap_to_size(payload, target).unwrap();
+        assert_eq!(wrapped.len(), target);
+        assert_eq!(&key.unwrap(&wrapped).unwrap()[..], payload);
+        assert!(matches!(
+            key.wrap_to_size(payload, target + MAX_PADDING + 1),
+            Err(CryptoError::InvalidObfuscatedDatagramSize)
+        ));
     }
 
     #[test]

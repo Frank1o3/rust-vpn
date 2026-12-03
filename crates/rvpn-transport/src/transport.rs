@@ -55,13 +55,18 @@ impl UdpTransport {
         }
         set_path_mtu_discovery(&socket);
         let target_mtu = config.max_datagram_size;
+        let initial_mtu = config.initial_datagram_size.unwrap_or(target_mtu);
         let minimum_mtu = tuning.minimum_mtu.unwrap_or_else(|| target_mtu.min(576));
         let recv_capacity = target_mtu + 1;
         Ok(Self {
             socket: Arc::new(socket),
             config,
             metrics: Arc::new(TransportMetrics::new()),
-            mtu: Arc::new(AdaptiveMtu::new(target_mtu, minimum_mtu)),
+            mtu: Arc::new(AdaptiveMtu::with_initial(
+                target_mtu,
+                initial_mtu,
+                minimum_mtu,
+            )),
             recv_pool: Arc::new(BufferPool::new(
                 recv_capacity,
                 tuning.receive_pool_size.max(1),
@@ -167,6 +172,77 @@ impl UdpTransport {
             }
             Err(error) => Err(self.on_send_error(error, attempted)),
         }
+    }
+
+    /// Send using a caller-owned peer MTU limit instead of the transport-wide
+    /// adaptive limit. Useful for shared sockets with independently sized paths.
+    pub async fn send_to_limited(
+        &self,
+        peer: SocketAddr,
+        payload: Bytes,
+        options: SendOptions,
+        peer_limit: usize,
+    ) -> Result<usize, TransportError> {
+        self.ensure_supported(options)?;
+        if payload.len() > peer_limit {
+            return Ok(0);
+        }
+        let attempted = payload.len();
+        match self.socket.send_to(&payload, peer).await {
+            Ok(sent) => {
+                self.on_send_success(sent);
+                Ok(sent)
+            }
+            Err(error) => Err(self.on_send_error(error, attempted)),
+        }
+    }
+
+    /// Send an authenticated, deliberately oversized path probe. The datagram
+    /// may exceed the currently confirmed size but never the configured cap.
+    pub async fn send_probe_to(
+        &self,
+        peer: SocketAddr,
+        payload: Bytes,
+        options: SendOptions,
+    ) -> Result<usize, TransportError> {
+        self.ensure_supported(options)?;
+        if payload.len() > self.config.max_datagram_size {
+            return Err(TransportError::PathMtuExceeded {
+                attempted: payload.len(),
+                effective: self.config.max_datagram_size,
+            });
+        }
+        let attempted = payload.len();
+        match self.socket.send_to(&payload, peer).await {
+            Ok(sent) => {
+                self.on_send_success(sent);
+                Ok(sent)
+            }
+            Err(error) => {
+                if is_message_too_long(&error) {
+                    self.metrics.record_send_error();
+                    self.metrics.record_dropped_oversized();
+                    Err(TransportError::PathMtuExceeded {
+                        attempted,
+                        effective: self.mtu.effective_mtu(),
+                    })
+                } else {
+                    Err(error.into())
+                }
+            }
+        }
+    }
+
+    pub fn confirm_probe_size(&self, size: usize) -> bool {
+        let confirmed = self.mtu.confirm_probe_size(size);
+        if confirmed {
+            self.metrics.record_mtu_change();
+        }
+        confirmed
+    }
+
+    pub fn record_path_mtu_change(&self) {
+        self.metrics.record_mtu_change();
     }
 
     fn on_send_success(&self, sent: usize) {

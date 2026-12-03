@@ -80,7 +80,9 @@ class RvpnService : VpnService() {
 
             val builder = Builder()
                 .setSession("RVPN")
-                .setMtu(tunnelMtu)
+                // Keep the platform TUN at the configured ceiling. Rust starts
+                // at the path-safe MTU and raises it only after authenticated probes.
+                .setMtu(config.mtu)
                 .addAddress(config.tunnelAddress, config.tunnelPrefixLength)
 
             if (config.ipv6Enabled && config.tunnelAddressV6.isNotEmpty()) {
@@ -172,6 +174,7 @@ class RvpnService : VpnService() {
                 obfuscationKeyHex = config.obfuscationKey,
                 tunFd = tunFd,
                 mtu = tunnelMtu,
+                maxMtu = config.mtu,
                 rekeyPacketLimit = config.rekeyPacketLimit,
                 retryIntervalMs = config.retryIntervalMs,
                 retryLimit = config.retryLimit,

@@ -4,14 +4,17 @@ use rvpn_core::SessionId;
 use rvpn_crypto::{AEAD_TAG_LEN, AuthConfig, ObfuscationKey};
 use rvpn_interface::VirtualInterface;
 use rvpn_protocol::{
-    HEADER_LEN, HandshakeMessage, Header, InitiatorHandshake, Packet, PacketKind, ProtectedSession,
+    HEADER_LEN, HandshakeMessage, Header, InitiatorHandshake, MtuProbe, Packet, PacketKind,
+    ProtectedSession,
 };
-use rvpn_transport::{OutboundQueue, SendOptions, TransportConfig, TransportError, UdpTransport};
+use rvpn_transport::{
+    MtuProbeTracker, OutboundQueue, SendOptions, TransportConfig, TransportError, UdpTransport,
+};
 use std::time::Duration;
 use std::{net::SocketAddr, os::fd::RawFd, sync::Arc, time::Instant};
 use tokio::{
     sync::watch,
-    time::{sleep, timeout},
+    time::{interval, sleep, timeout},
 };
 
 pub struct AndroidTunnelConfig {
@@ -21,12 +24,40 @@ pub struct AndroidTunnelConfig {
     pub auth: rvpn_crypto::AuthConfig,
     pub obfuscation_key: Option<[u8; 32]>,
     pub mtu: u16,
+    pub max_mtu: u16,
     pub rekey_packet_limit: u64,
     pub retry_interval_ms: u64,
     pub retry_limit: u32,
     pub socket_protector: Option<Arc<dyn Fn(RawFd) -> bool + Send + Sync + 'static>>,
     pub stats: Option<Arc<crate::stats::TunnelStats>>,
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+}
+
+fn seal_mtu_probe(
+    session: &mut ProtectedSession,
+    kind: PacketKind,
+    probe: MtuProbe,
+    target_size: usize,
+    obfuscation: Option<&ObfuscationKey>,
+) -> Result<bytes::Bytes> {
+    let wrapper_base = if obfuscation.is_some() { 13 } else { 0 };
+    let plaintext_size = target_size
+        .checked_sub(HEADER_LEN + AEAD_TAG_LEN + wrapper_base)
+        .context("MTU probe target is smaller than protocol overhead")?;
+    if plaintext_size < MtuProbe::ENCODED_LEN {
+        bail!("MTU probe target cannot hold its control payload");
+    }
+    let mut plaintext = vec![0; plaintext_size];
+    plaintext[..MtuProbe::ENCODED_LEN].copy_from_slice(&probe.encode());
+    let encoded = session.seal(kind, &plaintext)?.encode();
+    let wire = match obfuscation {
+        Some(key) => key.wrap_to_size(&encoded, target_size)?,
+        None => encoded,
+    };
+    if wire.len() != target_size {
+        bail!("MTU probe did not reach its target datagram size");
+    }
+    Ok(wire)
 }
 
 /// Send `wire` to `peer`, logging and reporting path failures to the adaptive MTU.
@@ -57,6 +88,7 @@ pub async fn run_tunnel(
             config.tun_fd,
             "rvpn-android".into(),
             config.mtu,
+            config.max_mtu,
             DeviceMode::Tun,
         )
     }
@@ -89,7 +121,9 @@ pub async fn run_tunnel(
     let transport = UdpTransport::open(TransportConfig {
         local_address: local_bind,
         remote_address: None,
-        max_datagram_size: usize::from(config.mtu) + wire_overhead,
+        max_datagram_size: (usize::from(config.max_mtu) + wire_overhead)
+            .min(rvpn_transport::MAX_UDP_PAYLOAD_SIZE),
+        initial_datagram_size: Some(usize::from(config.mtu) + wire_overhead),
     })
     .await
     .context("opening UDP transport")?;
@@ -143,6 +177,22 @@ pub async fn run_tunnel(
     // slow/congested socket send never blocks this select! loop from
     // servicing shutdown, rekeys, or inbound decrypt in the same iteration.
     let (outbound, mut outbound_rx) = OutboundQueue::new(256);
+    let mut mtu_probe_tick = interval(Duration::from_secs(1));
+    let wire_overhead = HEADER_LEN
+        + AEAD_TAG_LEN
+        + if obfuscation.is_some() {
+            rvpn_crypto::OBFUSCATION_OVERHEAD
+        } else {
+            0
+        };
+    let tx_path = MtuProbeTracker::new(
+        transport.config().max_datagram_size,
+        transport.effective_mtu(),
+    );
+    let rx_path = MtuProbeTracker::new(
+        transport.config().max_datagram_size,
+        usize::from(config.mtu) + wire_overhead,
+    );
 
     loop {
         tokio::select! {
@@ -158,6 +208,34 @@ pub async fn run_tunnel(
                         let _ = send_wire(&transport, server, wire).await;
                     }
                     return Ok(());
+                }
+            }
+            _ = mtu_probe_tick.tick() => {
+                if tx_path.reduce_to(transport.effective_mtu()) {
+                    let mtu = tx_path.effective_mtu().min(rx_path.effective_mtu())
+                        .saturating_sub(wire_overhead)
+                        .clamp(576, usize::from(config.max_mtu)) as u16;
+                    if let Err(error) = tun.set_mtu(mtu).await {
+                        tracing::debug!(%error, mtu, "could not update Android tunnel MTU");
+                    }
+                }
+                if let Some(candidate) = tx_path.begin_probe() {
+                    let probe = MtuProbe {
+                        nonce: candidate.nonce,
+                        datagram_size: candidate.datagram_size as u16,
+                    };
+                    match seal_mtu_probe(&mut session, PacketKind::MtuProbe, probe, candidate.datagram_size, obfuscation.as_ref()) {
+                        Ok(wire) => {
+                            if let Err(error) = transport.send_probe_to(server, wire, SendOptions::default()).await {
+                                tx_path.record_failure(candidate.datagram_size);
+                                tracing::debug!(%error, size = candidate.datagram_size, "Android MTU growth probe send failed");
+                            }
+                        }
+                        Err(error) => {
+                            tx_path.record_failure(candidate.datagram_size);
+                            tracing::debug!(%error, "could not construct Android MTU probe");
+                        }
+                    }
                 }
             }
             // Keepalive: keep NAT mappings alive with a sealed, empty Keepalive packet.
@@ -219,6 +297,7 @@ pub async fn run_tunnel(
             datagram = transport.receive() => {
                 let datagram = datagram.context("receiving UDP datagram")?;
                 let peer = datagram.peer;
+                let wire_bytes = datagram.payload.len();
                 let payload = match &obfuscation {
                     Some(key) => match key.unwrap(&datagram.payload) {
                         Ok(payload) => payload,
@@ -273,6 +352,7 @@ pub async fn run_tunnel(
                         }
                         continue;
                     }
+                    Ok(packet) if packet.header.kind == PacketKind::MtuProbe || packet.header.kind == PacketKind::MtuProbeAck => packet,
                     Ok(_) => continue,
                     Err(error) => {
                         tracing::warn!(%error, "discarding malformed RVPN packet");
@@ -280,8 +360,52 @@ pub async fn run_tunnel(
                     }
                 };
 
+                if packet.header.kind == PacketKind::MtuProbe {
+                    if let Ok(plaintext) = session.open(packet)
+                        && let Ok(probe) = MtuProbe::decode(&plaintext)
+                        && usize::from(probe.datagram_size) == wire_bytes
+                        && rx_path.observe_received(wire_bytes)
+                    {
+                        server = peer;
+                        let ack = session.seal(PacketKind::MtuProbeAck, &probe.encode())?;
+                        let wire = match &obfuscation {
+                            Some(key) => key.wrap(&ack.encode())?,
+                            None => ack.encode(),
+                        };
+                        if let Err(error) = send_wire(&transport, server, wire).await {
+                            tracing::debug!(%error, "Android MTU probe acknowledgement send failed");
+                        }
+                        let mtu = tx_path.effective_mtu().min(rx_path.effective_mtu())
+                            .saturating_sub(wire_overhead)
+                            .clamp(576, usize::from(config.max_mtu)) as u16;
+                        tun.set_mtu(mtu).await?;
+                    }
+                    continue;
+                }
+                if packet.header.kind == PacketKind::MtuProbeAck {
+                    if let Ok(plaintext) = session.open(packet)
+                        && let Ok(probe) = MtuProbe::decode(&plaintext)
+                        && tx_path.acknowledge(probe.nonce, usize::from(probe.datagram_size))
+                        && transport.confirm_probe_size(usize::from(probe.datagram_size))
+                    {
+                        server = peer;
+                        let mtu = tx_path.effective_mtu().min(rx_path.effective_mtu())
+                            .saturating_sub(wire_overhead)
+                            .clamp(576, usize::from(config.max_mtu)) as u16;
+                        tun.set_mtu(mtu).await?;
+                    }
+                    continue;
+                }
+
                 match session.open(packet) {
                     Ok(plaintext) => {
+                        rx_path.observe_received(wire_bytes);
+                        let mtu = tx_path.effective_mtu().min(rx_path.effective_mtu())
+                            .saturating_sub(wire_overhead)
+                            .clamp(576, usize::from(config.max_mtu)) as u16;
+                        if tun.mtu() != mtu {
+                            tun.set_mtu(mtu).await?;
+                        }
                         // Discard any legacy empty-Data keepalives from an
                         // older packet format.
                         if plaintext.is_empty() {

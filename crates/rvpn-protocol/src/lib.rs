@@ -8,6 +8,6 @@ pub use authenticated_handshake::{HandshakeError, InitiatorHandshake, ResponderH
 pub use handshake::{
     AuthProof, HandshakeMessage, HandshakeRole, HandshakeState, HandshakeTranscript,
 };
-pub use packet::{HEADER_LEN, Header, Packet, PacketKind, ProtocolError, VERSION};
+pub use packet::{HEADER_LEN, Header, MtuProbe, Packet, PacketKind, ProtocolError, VERSION};
 pub use replay::{ReplayError, ReplayWindow};
 pub use session::{ProtectedSession, SessionError};

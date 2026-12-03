@@ -15,6 +15,7 @@ pub async fn create_client_devices(
             VirtualInterface::create(TunConfig {
                 name: config.interface.name.clone(),
                 mtu,
+                max_mtu: Some(config.interface.mtu.unwrap_or(mtu)),
                 mode: DeviceMode::Tun,
             })
             .await?,

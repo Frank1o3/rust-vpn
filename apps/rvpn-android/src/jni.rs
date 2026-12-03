@@ -178,6 +178,7 @@ pub extern "system" fn Java_org_rvpn_client_RvpnNative_startTunnel<'local>(
     obfuscation_key_str: JString<'local>,
     tun_fd: jint,
     mtu: jint,
+    max_mtu: jint,
     rekey_limit: jlong,
     retry_interval_ms: jlong,
     retry_limit: jint,
@@ -330,6 +331,7 @@ pub extern "system" fn Java_org_rvpn_client_RvpnNative_startTunnel<'local>(
                 auth,
                 obfuscation_key,
                 mtu: if mtu <= 0 { 1400 } else { mtu as u16 },
+                max_mtu: if max_mtu <= 0 { 1400 } else { max_mtu as u16 },
                 rekey_packet_limit: if rekey_limit < 0 {
                     0
                 } else {

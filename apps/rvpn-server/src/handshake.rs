@@ -388,6 +388,7 @@ pub async fn maybe_send_rekey(
     send_wire(transport, peer.endpoint, request.encode(), obfuscation).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn finish_pending(
     pending: &mut PendingHandshakes,
     active: &mut std::collections::HashMap<SessionId, ActivePeer>,
@@ -395,6 +396,8 @@ pub fn finish_pending(
     packet: Packet,
     grace_period: Duration,
     rx_rate_bytes_per_sec: u64,
+    target_mtu: usize,
+    initial_mtu: usize,
 ) -> Vec<SessionId> {
     let session_id = packet.header.session_id;
 
@@ -491,20 +494,36 @@ pub fn finish_pending(
     });
 
     let mut session = session;
-    let (stats, rx_limiter) = if let Some(existing) = active.get(&id) {
-        session.inherit_previous(&existing.session, grace_period);
-        let mut stats = existing.stats;
-        stats.record_rekey();
-        (stats, existing.rx_limiter)
-    } else {
-        (
-            Default::default(),
-            crate::state::PeerRateLimiter::new(rx_rate_bytes_per_sec),
-        )
-    };
+    let (stats, rx_limiter, initial_tx_mtu, initial_rx_mtu) =
+        if let Some(existing) = active.get(&id) {
+            session.inherit_previous(&existing.session, grace_period);
+            let mut stats = existing.stats;
+            stats.record_rekey();
+            (
+                stats,
+                existing.rx_limiter,
+                existing.tx_mtu.effective_mtu(),
+                existing.rx_mtu.effective_mtu(),
+            )
+        } else {
+            (
+                Default::default(),
+                crate::state::PeerRateLimiter::new(rx_rate_bytes_per_sec),
+                initial_mtu,
+                initial_mtu,
+            )
+        };
 
     let name = identity.name.clone();
-    let mut peer = ActivePeer::new(identity, session, endpoint, rx_rate_bytes_per_sec);
+    let mut peer = ActivePeer::new(
+        identity,
+        session,
+        endpoint,
+        rx_rate_bytes_per_sec,
+        target_mtu,
+        initial_tx_mtu,
+        initial_rx_mtu,
+    );
     peer.stats = stats;
     peer.rx_limiter = rx_limiter;
     active.insert(id, peer);

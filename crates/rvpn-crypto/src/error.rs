@@ -16,6 +16,8 @@ pub enum CryptoError {
     AuthenticationFailed,
     #[error("obfuscated datagram is too short to contain a valid envelope")]
     ObfuscationTooShort,
+    #[error("requested obfuscated datagram size is outside the supported padding range")]
+    InvalidObfuscatedDatagramSize,
     #[error("invalid Ed25519 identity key encoding")]
     InvalidIdentityKey,
 }
